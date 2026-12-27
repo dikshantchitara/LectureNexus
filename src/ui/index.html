@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LectureNexus</title>
+  <meta name="description" content="Records lectures and writes the notes.">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="name" href="#record">LectureNexus</a>
+    <nav aria-label="Main">
+      <a href="#record">Record</a>
+      <a href="#notes">Notes</a>
+      <a href="#connect">Connect</a>
+      <a href="#settings">Settings</a>
+      <a href="#log">Log</a>
+      <svg class="nav-line" aria-hidden="true" viewBox="0 0 100 8" preserveAspectRatio="none"><path pathLength="1" d="M2 5 C 30 2, 65 7, 98 3"/></svg>
+    </nav>
+    <a class="now" href="#record" hidden><span class="now-state"></span> <span class="now-time"></span></a>
+  </header>
+
+  <main>
+    <section id="record" aria-labelledby="record-title">
+      <div class="lecture">
+        <div class="lecture-text">
+          <h1 id="record-title">Play your lecture, then press start</h1>
+          <p id="record-sub">It listens to this PC’s sound and writes the notes for you.</p>
+        </div>
+        <p id="timer" class="timer" hidden>0:00</p>
+      </div>
+
+      <div class="stage">
+        <canvas id="voice" aria-hidden="true"></canvas>
+        <button id="start" class="primary start">Start recording</button>
+        <svg class="ring" aria-hidden="true" viewBox="0 0 320 130"><path pathLength="1" d="M52 24 C 120 2, 300 0, 308 62 C 314 118, 190 128, 120 124 C 40 120, 6 98, 12 60 C 18 26, 90 8, 190 10"/></svg>
+      </div>
+
+      <div class="controls">
+        <fieldset id="language" class="choice"><legend>The teacher speaks</legend></fieldset>
+        <div class="buttons live-only">
+          <button id="pause">Pause</button>
+          <button id="save">Save now</button>
+          <button id="finish" class="primary">Finish</button>
+        </div>
+      </div>
+
+      <label class="check auto"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
+
+      <div id="saved" class="saved" role="status" hidden>
+        <svg aria-hidden="true" viewBox="0 0 40 32"><path pathLength="1" d="M3 17 L14 28 L37 4"/></svg>
+        <p>Saved as <strong id="saved-title"></strong></p>
+        <a id="saved-open" class="button">Read the notes</a>
+      </div>
+
+      <ul class="legend live-only" aria-label="What the marks mean">
+        <li data-kind="alert"><span>Important</span> <b>0</b></li>
+        <li data-kind="definition"><span>Definition</span> <b>0</b></li>
+        <li data-kind="formula"><span>O(n) or formula</span> <b>0</b></li>
+      </ul>
+      <p id="waiting" class="quiet live-only">The first lines appear after about 20 seconds of speech. You can close this window, recording goes on in the tray.</p>
+      <ol id="lines" class="lines" aria-live="off"></ol>
+
+      <div id="recent" class="recent" hidden>
+        <h2>Latest notes</h2>
+        <ul class="note-list"></ul>
+      </div>
+    </section>
+
+    <section id="notes" aria-label="Notes" hidden>
+      <div class="shelf">
+        <label class="search"><span class="sr">Search the notes</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
+        <div class="buttons small">
+          <button id="fold">Close all</button>
+          <button id="browse">Open in Explorer</button>
+        </div>
+        <div id="library" class="tree"></div>
+      </div>
+      <article id="reader" class="reader" tabindex="-1"></article>
+    </section>
+
+    <section id="connect" aria-labelledby="connect-title" hidden>
+      <h1 id="connect-title">Where your notes go</h1>
+      <p class="lead">Every lecture becomes a Markdown file. It can also travel on from there.</p>
+      <div class="route" data-on="true">
+        <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
+        <div>
+          <h2>Markdown files</h2>
+          <p>Filed by channel, one file per video.</p>
+          <p class="path" id="output-path"></p>
+          <div class="buttons"><button id="open-folder">Open the folder</button><button id="change-folder">Change</button></div>
+        </div>
+      </div>
+      <div class="route" id="route-folder">
+        <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
+        <div>
+          <h2>Obsidian or another folder</h2>
+          <p>Copies each note into a vault, OneDrive or any folder you choose.</p>
+          <p class="path" id="copy-path"></p>
+          <div class="buttons"><button id="pick-copy">Choose a folder</button><button id="stop-copy">Stop copying</button></div>
+        </div>
+      </div>
+      <div class="route" id="route-notion">
+        <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
+        <div>
+          <h2>Notion</h2>
+          <p>Makes one page per channel with a page per lecture inside. This is the only part of the app that uses the internet.</p>
+          <form id="notion-form">
+            <ol class="steps">
+              <li>At notion.so/my-integrations, create an integration and copy its secret.</li>
+              <li>In Notion, open the page that should hold your lectures. In its menu, choose Connections and add the integration.</li>
+              <li>Paste both here.</li>
+            </ol>
+            <label>Integration secret<input id="notion-token" type="password" autocomplete="off" spellcheck="false"></label>
+            <label>Link to the page<input id="notion-parent" type="url" autocomplete="off" spellcheck="false" placeholder="https://www.notion.so/…"></label>
+            <p class="quiet">The secret is kept in Windows Credential Manager, not in a file.</p>
+            <button class="primary">Connect Notion</button>
+          </form>
+          <div id="notion-on">
+            <label class="check"><input type="checkbox" data-setting="notion.auto_send"> Send every finished lecture by itself</label>
+            <div class="buttons"><button id="notion-off">Disconnect</button></div>
+          </div>
+          <p class="answer" role="status"></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h1 id="settings-title">Settings</h1>
+      <p class="lead">Changes are saved as you make them. <span id="settings-saved" role="status"></span></p>
+
+      <h2>Notes</h2>
+      <label class="check"><input type="checkbox" data-setting="follow_video"> Start a new note for each video, named after it</label>
+      <label class="row"><span>How much to keep<small>Share of the sentences that make it into the notes</small></span>
+        <span class="slider"><input type="range" min="10" max="60" step="1" data-setting="summary_ratio" data-scale="100"><output></output></span></label>
+      <label class="row"><span>Save while recording<small>Minutes between saves, 0 for only at the end</small></span>
+        <input type="number" min="0" max="120" step="1" required data-setting="autosave_minutes"></label>
+
+      <h2>Shortcuts</h2>
+      <p class="quiet">They work while the video is in front. Select one and press the new keys.</p>
+      <div class="row"><span>Start or resume</span><button class="keys" data-hotkey="start"></button></div>
+      <div class="row"><span>Pause</span><button class="keys" data-hotkey="pause"></button></div>
+      <div class="row"><span>Save now<small>While paused, finishes the lecture</small></span><button class="keys" data-hotkey="export"></button></div>
+
+      <h2>Speech</h2>
+      <div id="models"></div>
+      <form id="add-model" class="row"><span>Add a language<small>Needs a Whisper model file in GGML format, and the language’s code, such as de or hi</small></span>
+        <span class="pair"><input id="model-code" aria-label="Language code" placeholder="de" pattern="[a-z]{2,3}" required size="4"><button>Choose the file</button></span></form>
+      <label class="row"><span>Processor threads<small>0 picks a number that leaves the video running smoothly</small></span>
+        <input type="number" min="0" max="64" step="1" required data-setting="threads"></label>
+      <label class="row"><span>Ignore sound quieter than<small>Raise it if noise turns into words. From the next recording on</small></span>
+        <input type="number" min="0" max="0.5" step="0.0001" required data-setting="silence_rms"></label>
+
+      <h2>Phrases that mark a line</h2>
+      <p class="quiet">One per line. These are regular expressions, and capitals do not matter.</p>
+      <label class="block">Important<textarea rows="5" spellcheck="false" data-setting="cues.alert"></textarea></label>
+      <label class="block">Definition<textarea rows="5" spellcheck="false" data-setting="cues.definition"></textarea></label>
+      <label class="block">Complexity<textarea rows="5" spellcheck="false" data-setting="cues.complexity"></textarea></label>
+      <label class="block">Formula<textarea rows="5" spellcheck="false" data-setting="cues.formula"></textarea></label>
+      <p class="quiet" id="version"></p>
+    </section>
+
+    <section id="log" aria-labelledby="log-title" hidden>
+      <div class="log-head">
+        <h1 id="log-title">Log</h1>
+        <fieldset class="choice" id="log-filter"><legend class="sr">Show</legend>
+          <label><input type="radio" name="log" value="all" checked><span>Everything</span></label>
+          <label><input type="radio" name="log" value="problems"><span>Problems</span></label>
+        </fieldset>
+        <button id="copy-log">Copy</button>
+      </div>
+      <ol id="log-lines" class="log-lines" tabindex="0" aria-label="Log lines"></ol>
+      <p class="path" id="log-path"></p>
+    </section>
+  </main>
+
+  <div id="problem" class="problem" role="alert" hidden><p></p><button>Dismiss</button></div>
+</body>
+</html>

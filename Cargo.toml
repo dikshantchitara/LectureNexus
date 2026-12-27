@@ -1,0 +1,55 @@
+[package]
+name = "lecturenexus"
+version = "0.1.0"
+edition = "2024"
+description = "Offline lecture transcriber that writes Markdown crash notes, with no LLM"
+
+[features]
+# CPU is the default. GPU builds need the matching SDK installed.
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+# Puts both speech models inside the exe. They must be in the models folder when building.
+bundled = []
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+global-hotkey = "0.11.0"
+hound = "3.5.1"
+regex = "1.13.2"
+rfd = { version = "0.18.0", default-features = false }
+rubato = "5.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+tray-icon = "0.29.0"
+unicode-segmentation = "1.14.0"
+ureq = { version = "3.6.1", default-features = false, features = ["native-tls", "json"] }
+wasapi = "0.28.0"
+whisper-rs = "0.16.0"
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Media_Control",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+wry = "0.58.2"
+
+[profile.release]
+lto = "thin"
+strip = true

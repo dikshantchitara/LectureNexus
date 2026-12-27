@@ -1,0 +1,68 @@
+# Built-in defaults. The app's Settings screen writes only what you change to
+# %APPDATA%\\LectureNexus\\config\\config.toml.
+
+# An entry of [models], or "auto" to tell English and Hinglish apart while the teacher talks.
+language = "auto"
+
+# Where notes are saved. Empty means Documents\CrashNotes.
+output_dir = ''
+
+# Share of sentences kept in the chronological notes (0.05 to 1.0).
+summary_ratio = 0.27
+
+# Start a new document for each video, named after it.
+follow_video = true
+
+# Start recording when a video starts playing, and finish when it has ended.
+auto_record = false
+
+# Save notes automatically every N minutes while recording. 0 turns it off.
+autosave_minutes = 5
+
+# Transcription threads. 0 picks min(4, logical CPUs / 2).
+threads = 0
+
+# Audio quieter than this RMS level (0.0 to 1.0) counts as dead silence and is skipped.
+silence_rms = 0.0005
+
+# GGML Whisper models by spoken language. A relative path is looked up next to the exe, in the
+# folders above it, and in the current folder. Add others by language code, for example
+# de = 'models/ggml-base.bin'.
+[models]
+en = 'models/ggml-base.en-q5_1.bin'
+hinglish = 'models/ggml-hinglish-swift-q8_0.bin'
+
+# Copies every saved note into this folder, for example an Obsidian vault. Empty is off.
+[folder]
+path = ''
+
+# Sends finished lectures to Notion. The token lives in Windows Credential Manager.
+[notion]
+parent = ''
+auto_send = true
+
+# Global shortcuts. Change one if another app already uses it.
+[hotkeys]
+start = "Ctrl+Alt+R"
+pause = "Ctrl+Alt+P"
+export = "Ctrl+Alt+S"
+
+# Case-insensitive regular expressions that flag sentences.
+[cues]
+alert = [
+    '\bimportant\b', '\binterview', '\bfrequently asked\b', '\bremember\b', '\bkey takeaway',
+    '\bin summary\b', '\bbottom line\b', '\bgotcha', '\bedge case', '\b(?:on|in) the exam\b',
+    '\byaad (?:rakh|kar)', '\bdhya?aa?n (?:se|rakh|do|de)', '\bexam m(?:ein|e|ai|ain)\b',
+    '\bpoo?chh?[ae]', '\bzaroori?\b', '\bzaruri\b', '\bmahatva?poorn', '\bdhya?aa?n me',
+]
+definition = [
+    '\b(?:is|are) defined as\b', '\brefers? to\b', '\bmeans that\b', '\bstands for\b',
+    '\b(?:is|are) (?:called|known as)\b', '\bka (?:matlab|arth)\b', '\bmatlab (?:hai|hota|ki)\b',
+    '\b(?:kahte|kehte|bolte) hain?\b', '\bkaha jaa?ta\b', '\bparibhaa?shaa?\b',
+]
+complexity = [
+    '\btime complexity\b', '\bspace complexity\b', '\bO\(', '\bbig[- ]O\b',
+    '\bO of (?:1|one|n|log|v|e)\b', '\btrade-?\s?offs?\b', '\b(?:dis)?advantages?\b',
+    '\bpros and cons\b', '\bfaa?y[ad]', '\bfaa?id[ae]', '\bnuks?aa?n\b',
+]
+formula = ['\S\s*=\s*\S', '\bequals\b', '\bformula\b', '\bO\(', '\bO of (?:1|one|n|log|v|e)\b', '\bbaraa?bar\b']

@@ -1,0 +1,17 @@
+# Build settings for whisper.cpp, read by the whisper-rs-sys build script.
+# After changing any of them, run: cargo clean --release -p whisper-rs-sys
+# They suit the x86_64-pc-windows-gnu toolchain. With MSVC, delete the "MinGW only" lines.
+[env]
+# bindgen needs libclang.dll. See "Building" in README.md for where to get it.
+LIBCLANG_PATH = { value = ".tools/libclang", relative = true }
+C_INCLUDE_PATH = { value = ".tools/libclang/include", relative = true }
+# MinGW only: libclang assumes MSVC headers unless told otherwise.
+BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-w64-mingw32"
+# Target any AVX2 CPU (2013+) instead of only the CPU that compiled the exe.
+GGML_NATIVE = "OFF"
+# MinGW only. Setting these also drops the MSVC-only /utf-8 flag that whisper-rs-sys adds.
+# -muse-unaligned-vector-move avoids crashes from GCC's 32-byte stack alignment bug on Win64.
+CMAKE_C_FLAGS = "-Wa,-muse-unaligned-vector-move"
+CMAKE_CXX_FLAGS = "-Wa,-muse-unaligned-vector-move"
+# MinGW only.
+CMAKE_PROJECT_INCLUDE = { value = ".cargo/mingw-lib-prefix.cmake", relative = true }
