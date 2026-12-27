@@ -4,8 +4,10 @@
 //! that differs from its twin was edited, and is never overwritten by a recording.
 
 use crate::config::Config;
+use crate::connect::writer::Writer;
 use crate::nlp::{NoteEngine, exporter};
 use crate::session::{self, TRANSCRIPTS, Transcript};
+use crate::study;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +29,9 @@ pub struct Entry {
     pub definitions: Vec<u64>,
     /// Time of the last transcript line, in seconds.
     pub length: u64,
+    /// Written by a language model, not only picked from the transcript.
+    pub exam: bool,
+    pub edited: bool,
 }
 
 /// All notes that contain every word of `query`, newest first.
@@ -90,6 +95,8 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
             .collect(),
         callouts: times("Callouts"),
         definitions: times("Definitions"),
+        exam: text.contains(study::MARK),
+        edited: is_edited(root, path),
         length: text.lines().filter_map(line_time).max().unwrap_or(0),
     }
 }
@@ -169,15 +176,42 @@ fn transcript_of(root: &Path, note: &Path) -> Result<PathBuf> {
     Ok(dated)
 }
 
-pub fn render(cfg: &Config, transcript: &Transcript) -> Result<String> {
-    let header = exporter::Header {
+fn header(transcript: &Transcript) -> exporter::Header<'_> {
+    exporter::Header {
         video: transcript.video.as_ref(),
         started: transcript.started,
         duration: transcript.segments.iter().fold(0.0, |end, s| s.end.max(end)),
         model: "from transcript",
         skipped: 0.0,
-    };
-    Ok(exporter::render(&header, &NoteEngine::new(cfg)?.build(&transcript.segments)))
+    }
+}
+
+pub fn render(cfg: &Config, transcript: &Transcript) -> Result<String> {
+    Ok(exporter::render(&header(transcript), &NoteEngine::new(cfg)?.build(&transcript.segments)))
+}
+
+/// Has a language model write exam notes in place of a note. A note that the user edited is kept,
+/// and the exam notes go next to it. Returns the file written.
+pub fn write_exam_notes(cfg: &Config, writer: &Writer, note: &Path) -> Result<PathBuf> {
+    let root = &cfg.output_dir;
+    let transcript = session::read_transcript(&transcript_of(root, note)?)
+        .context("This note has no transcript to work from")?;
+    // Cleaned of sounds and stuck repetitions.
+    let lines = NoteEngine::new(cfg)?.build(&transcript.segments).transcript;
+    let (guide, model) = study::make(writer, &lines)?;
+    let fresh = study::render(&header(&transcript), &model, &guide, &lines);
+    let fresh = keep_title(note, fresh)?;
+    save_generated(root, note, &fresh)
+}
+
+/// Puts the title of the present note on its new version, because the user may have chosen it.
+fn keep_title(note: &Path, fresh: String) -> Result<String> {
+    let old = std::fs::read_to_string(note).context("Cannot open this note")?;
+    let title = old.lines().find(|l| l.starts_with("# "));
+    Ok(match (title, fresh.split_once('\n')) {
+        (Some(title), Some((_, rest))) => format!("{title}\n{rest}"),
+        _ => fresh,
+    })
 }
 
 /// Makes a note again from its transcript, keeping a title the user chose. Replaces their edits.
@@ -185,14 +219,7 @@ pub fn rewrite(cfg: &Config, note: &Path) -> Result<()> {
     let root = &cfg.output_dir;
     let transcript = session::read_transcript(&transcript_of(root, note)?)
         .context("This note has no transcript to work from")?;
-    let fresh = render(cfg, &transcript)?;
-    let old = std::fs::read_to_string(note).context("Cannot open this note")?;
-    let title = old.lines().find(|l| l.starts_with("# "));
-    let fresh = match (title, fresh.split_once('\n')) {
-        (Some(title), Some((_, rest))) => format!("{title}\n{rest}"),
-        _ => fresh,
-    };
-    write_with_twin(root, note, &fresh)
+    write_with_twin(root, note, &keep_title(note, render(cfg, &transcript)?)?)
 }
 
 /// Renames a note, or moves it to another folder, and returns its new place. Its transcript is

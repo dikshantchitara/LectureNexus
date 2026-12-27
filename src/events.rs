@@ -19,6 +19,10 @@ pub enum Event {
     Lines { lines: Vec<Line> },
     /// `finished` means the document is complete for now, not just autosaved.
     Saved { path: PathBuf, finished: bool },
+    /// Exam notes are being written for this note, or are done.
+    Studying { path: PathBuf, on: bool },
+    /// Progress of a download, in percent.
+    Downloading { percent: u64 },
     Problem { text: String },
     /// The problem reported last is over.
     Recovered,

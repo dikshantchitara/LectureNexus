@@ -125,7 +125,8 @@ main > section { max-width: 68rem; margin: 0 auto; padding: var(--space-6) var(-
 .timer { white-space: pre; font-size: var(--text-xxl); font-weight: 300; font-stretch: 88%; line-height: 1; font-variant-numeric: tabular-nums; }
 .stage { position: relative; display: grid; place-items: center; height: 10.5rem; margin: var(--space-4) 0; }
 .stage > * { grid-area: 1 / 1; }
-#voice { position: absolute; inset: 0; width: 100%; height: 100%; transition: transform 460ms var(--ease-out), opacity 160ms; }
+/* It lies over the start button, so it must let clicks through. */
+#voice { pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; transition: transform 460ms var(--ease-out), opacity 160ms; }
 .start { min-height: 5rem; padding: 0 var(--space-6); font-size: var(--text-xl); font-stretch: 108%; border-radius: 2.5rem; transition: transform 300ms var(--ease-out), opacity 200ms 60ms, background-color var(--dur-press); }
 .js body[data-phase="idle"] #voice { transform: scaleX(0.34); opacity: 0; }
 .js body:is([data-phase="recording"], [data-phase="paused"]) .start { transform: scale(1.1, 0.03); opacity: 0; pointer-events: none; }
@@ -227,6 +228,14 @@ main > #notes { max-width: 84rem; height: 100%; display: grid; grid-template-col
 .reader .lines { padding: 0; }
 .reader .line.found p { animation: found 900ms var(--ease-out); }
 @keyframes found { 25% { transform: translateX(10px); } }
+.points { display: grid; gap: var(--space-2); max-width: 68ch; }
+.points li { position: relative; padding-left: var(--space-5); }
+.points li::before { content: ""; position: absolute; left: 2px; top: 0.75em; width: 0.7rem; height: 2px; border-radius: 1px; background: var(--color-dust); }
+.points.key li { font-weight: 500; }
+.points.key li::before { background: var(--color-yellow); height: 3px; }
+.qa { margin: 0; border-top: 1px solid var(--color-rule); max-width: 68ch; }
+.qa p { padding: 0 0 var(--space-4) var(--space-5); animation: rise 220ms var(--ease-out); }
+.studying { animation: breathe 1.2s ease-in-out infinite alternate; }
 .terms { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .terms li { font-weight: 500; animation: chalk 300ms var(--ease-out) both; animation-delay: var(--delay); }
 code { font: inherit; font-weight: 600; }
@@ -247,7 +256,10 @@ details[open] summary::before { content: "−"; }
 .wire path { stroke-width: 3; stroke-dashoffset: 1; opacity: 0; transition: stroke-dashoffset 700ms var(--ease-out), opacity 120ms; }
 .route[data-on="true"] .wire path { stroke-dashoffset: 0; opacity: 1; }
 form label:not(.check), .block { display: grid; gap: var(--space-1); font-weight: 500; }
-#notion-form { display: grid; gap: var(--space-3); justify-items: start; width: 100%; }
+.route h3 { margin-top: var(--space-3); font-size: var(--text-m); font-weight: 600; }
+.secret { width: 100%; -webkit-text-security: disc; }
+progress { width: 100%; height: 8px; accent-color: var(--color-yellow); }
+#nvidia-form, #notion-form { display: grid; gap: var(--space-3); justify-items: start; width: 100%; }
 #notion-form label, #notion-form input { width: 100%; }
 .steps { list-style: decimal; padding-left: 1.25rem; display: grid; gap: var(--space-1); color: var(--color-dust); }
 .answer:empty { display: none; }
@@ -303,6 +315,14 @@ main > #log { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1f
   #notes[data-reading] .shelf, #notes:not([data-reading]) .reader { display: none; }
 }
 @media (min-width: 60.01rem) { .back { display: none; } }
+
+@media print {
+  :root { color-scheme: light; --color-board: white; --color-board-up: white; --color-board-down: white; --color-chalk: black; --color-dust: black; --color-rule: silver; }
+  html, body, main, main > section, .reader { display: block !important; height: auto !important; max-width: none !important; overflow: visible !important; padding: 0 !important; background: var(--color-board); color: var(--color-chalk); }
+  body > :not(main), main > section:not(#notes), .shelf, .reader .buttons, .reader .track, .panel, .turn, .edit-tools, details.transcript, .qa summary::before { display: none !important; }
+  .reader li, .qa { break-inside: avoid; }
+  .reader h2, .reader h3 { break-after: avoid; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after, ::view-transition-old(*), ::view-transition-new(*), ::view-transition-group(*) {

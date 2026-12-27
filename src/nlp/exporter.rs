@@ -1,6 +1,7 @@
 use super::Notes;
 use super::text::Sentence;
 use crate::media::Video;
+use crate::session::Segment;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use std::fmt::Write;
@@ -15,7 +16,8 @@ pub struct Header<'a> {
     pub skipped: f64,
 }
 
-pub fn render(header: &Header, notes: &Notes) -> String {
+/// The title and the facts about the recording.
+pub fn head(header: &Header) -> String {
     let mut md = String::new();
     let secs = header.duration.round() as u64;
     let _ = write!(
@@ -35,7 +37,11 @@ pub fn render(header: &Header, notes: &Notes) -> String {
     if header.skipped >= 1.0 {
         let _ = writeln!(md, "- **Audio not transcribed:** {:.0}s (see the log)", header.skipped);
     }
+    md
+}
 
+pub fn render(header: &Header, notes: &Notes) -> String {
+    let mut md = head(header);
     md.push_str("\n## 🔑 Key Concepts & Terms\n");
     if notes.terms.is_empty() {
         md.push_str("_None found._\n");
@@ -60,13 +66,16 @@ pub fn render(header: &Header, notes: &Notes) -> String {
         }
     }
     section(&mut md, "📖 Definitions & Formulas", &notes.definitions);
+    transcript(&mut md, &notes.transcript);
+    md
+}
 
+pub fn transcript(md: &mut String, segments: &[Segment]) {
     md.push_str("\n<details>\n<summary>Full Timestamped Transcript</summary>\n\n");
-    for s in &notes.transcript {
-        bullet(&mut md, s.start, &s.text);
+    for s in segments {
+        bullet(md, s.start, &s.text);
     }
     md.push_str("\n</details>\n");
-    md
 }
 
 impl Header<'_> {
@@ -78,8 +87,8 @@ impl Header<'_> {
     }
 }
 
-/// Video titles are outside text: they must not break the line or start an HTML tag.
-fn one_line(text: &str) -> String {
+/// For text from outside: it must not break the line or start an HTML tag.
+pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', "&lt;")
 }
 
@@ -118,7 +127,6 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::nlp::NoteEngine;
-    use crate::session::Segment;
     use chrono::TimeZone;
 
     const LECTURE: &str = "\

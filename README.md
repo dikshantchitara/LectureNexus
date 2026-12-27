@@ -2,9 +2,9 @@
 
 A Windows app that listens to whatever your PC is playing, writes it down with Whisper on your own
 processor, and turns it into Markdown crash notes. It understands English, Hinglish, and lectures
-that switch between the two. It uses no LLM.
+that switch between the two. The plain notes use no LLM, exam notes do and are optional.
 
-Nothing leaves your PC unless you connect Notion yourself.
+Nothing leaves your PC unless you connect Notion or NVIDIA yourself.
 
 ## Use
 
@@ -46,6 +46,24 @@ Documents\CrashNotes\
   45 seconds after playback stops.
 - A new video starts a new note by itself. Watching the rest of a video later continues its note.
 - Times are positions in the video where the player reports them, and recording time otherwise.
+
+## Exam notes
+
+**Write exam notes** turns a note into a short revision sheet: the facts to remember, topics in short
+points, definitions, and likely questions whose answers open when you select them. **Exam notes for
+all** does it for every note that does not have them yet, and **Print or save as PDF** makes a copy
+for paper. The full transcript stays at the end of the note.
+
+This needs a language model, set up under **Connect**. They are tried in this order:
+
+1. **NVIDIA**, with your own free keys from build.nvidia.com. The transcript is sent to NVIDIA. Several
+   keys share the load, and several models stand in for each other.
+2. **This PC**, through [Ollama](https://ollama.com). Nothing leaves the PC. The app offers to download
+   a model of 3.3 GB, and runs it only while it writes.
+
+Without either, or if both fail, you keep the notes that the app picks from the transcript itself.
+New lectures get exam notes by themselves when they finish, unless you quit the app right away.
+A language model can make mistakes, so check anything that looks odd against the transcript.
 
 ## Editing
 

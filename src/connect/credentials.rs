@@ -1,4 +1,4 @@
-//! Keeps the Notion token in Windows Credential Manager, encrypted for this Windows user.
+//! Keeps tokens and keys in Windows Credential Manager, encrypted for this Windows user.
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
@@ -9,6 +9,7 @@ use windows::Win32::Security::Credentials::{
 use windows::core::{HSTRING, PWSTR};
 
 pub const NOTION: &str = "LectureNexus/Notion";
+pub const NVIDIA: &str = "LectureNexus/NVIDIA";
 
 pub fn write(name: &str, secret: &str) -> Result<()> {
     let target = HSTRING::from(name);

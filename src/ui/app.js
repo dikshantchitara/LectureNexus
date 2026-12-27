@@ -30,6 +30,8 @@ const handlers = {
   lines: ({ lines }) => addLines(lines),
   levels: ({ values, total }) => voice.add(values, total),
   saved: lectureSaved,
+  studying: ({ path, on }) => showStudying(on ? path : null),
+  downloading: ({ percent }) => showDownload(percent),
   closing: closeCurtain,
 };
 
@@ -521,6 +523,7 @@ async function lectureSaved({ path, finished }) {
   }
   loadRecent();
   if (!finished) return;
+  $("#saved-study").textContent = "";
   $("#saved-title").textContent = path.split("/").at(-1).replace(/\.md$/, "");
   $("#saved-open").href = noteLink(path);
   if (live.phase !== "idle") return;
@@ -598,6 +601,7 @@ async function showLibrary() {
   box.replaceChildren(make("ul", {}, folderItem(tree(library), Boolean(query))));
   markOpenNote();
   showFoldButton();
+  showStudying(studying);
 }
 
 /** Groups the notes into the folders they are stored in. */
@@ -706,10 +710,10 @@ async function openNote(path, { quiet = false } = {}) {
   const order = $$("#library .note").map((a) => a.dataset.path);
   const forward = order.indexOf(path) >= order.indexOf(openNote.shown) ? 1 : -1;
   openNote.shown = path;
-  const before = { top: reader.scrollTop, open: $("details", reader)?.open };
+  const before = { top: reader.scrollTop, open: $(".transcript", reader)?.open };
   reader.classList.toggle("still", quiet);
   reader.replaceChildren(...renderNote(path, note), turnPage(path));
-  if (quiet && before.open) $("details", reader).open = true;
+  if (quiet && before.open) $(".transcript", reader)?.setAttribute("open", "");
   reader.scrollTop = quiet ? before.top : 0;
   if (!quiet) move(reader, [{ opacity: 0, transform: `translateX(${forward * 28}px)` }, { opacity: 1, transform: "none" }], 260, { fill: "none" });
   // Marks are drawn when their line first comes into view.
@@ -771,7 +775,9 @@ function markImportant(rows, row) {
 function editLine(line) {
   const text = $("p", line);
   const row = Number(line.dataset.row);
-  const before = text.textContent;
+  // The Markdown, so that bold and code survive.
+  const before = note.text.split("\n")[row].replace(STAMPED, "").replaceAll("&lt;", "<");
+  text.textContent = before;
   $$(".mark, .edit-tools", line).forEach((n) => n.remove());
   text.contentEditable = "plaintext-only";
   text.focus();
@@ -900,6 +906,77 @@ function rewritePanel() {
   };
 }
 
+/** The note that a language model is working on. */
+let studying = null;
+let studyingAll = false;
+function showStudying(path) {
+  if (studying && !path && $("#saved-open").href.endsWith(noteLink(studying))) $("#saved-study").textContent = "";
+  studying = path;
+  if (path && $("#saved-open").href.endsWith(noteLink(path))) $("#saved-study").textContent = ". Writing the exam notes";
+  for (const link of $$("#library .note")) link.classList.toggle("studying", link.dataset.path === path);
+  const b = $("#reader .study");
+  if (b) {
+    const here = path === openPath;
+    b.disabled = here;
+    b.classList.toggle("studying", here);
+    b.textContent = here ? "Writing exam notes" : b.dataset.label;
+  }
+  const left = library.filter((n) => !n.exam && !n.edited).length;
+  $("#study-all").hidden = !studyingAll && (left < 2 || !canStudy());
+  $("#study-all").textContent = studyingAll ? `Stop, ${left} left` : "Exam notes for all";
+}
+const canStudy = () => Boolean(settings?.nvidiaConnected || settings?.localModel);
+
+function studyButton(path, exam) {
+  const label = exam ? "Write exam notes again" : "Write exam notes";
+  const b = make("button", { className: exam ? "study" : "study primary", data: { label } }, label);
+  b.onclick = async () => {
+    if (!canStudy()) return (location.hash = "#connect");
+    const before = note.text;
+    showStudying(path);
+    try {
+      const to = await ask("studyNote", { path });
+      if (openPath !== path) return;
+      if (to !== path) return location.replace(noteLink(to));
+      note.undo.push(before);
+      await openNote(path);
+    } catch (error) {
+      fail(error);
+    } finally {
+      showStudying(null);
+    }
+  };
+  if (studying === path) queueMicrotask(() => showStudying(path));
+  return b;
+}
+
+$("#study-all").onclick = async () => {
+  studyingAll = !studyingAll;
+  showStudying(studying);
+  if (!studyingAll) return;
+  try {
+    while (studyingAll) {
+      const next = library.find((n) => !n.exam && !n.edited);
+      if (!next) break;
+      await ask("studyNote", { path: next.path });
+      await showLibrary();
+    }
+  } catch (error) {
+    fail(error);
+  } finally {
+    studyingAll = false;
+    showStudying(null);
+  }
+};
+
+/** Printed with the answers and without the transcript. */
+function printNote() {
+  const closed = $$("#reader .qa:not([open])");
+  closed.forEach((qa) => (qa.open = true));
+  addEventListener("afterprint", () => closed.forEach((qa) => (qa.open = false)), { once: true });
+  print();
+}
+
 function movePanel() {
   const { path } = note;
   const at = path.lastIndexOf("/");
@@ -968,7 +1045,7 @@ function resizeText(step) {
 }
 
 /** Turns a notes file into the page. It only needs to know the Markdown that this app writes. */
-function renderNote(path, { text, notionLink }) {
+function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam notes:** ") }) {
   const plain = (s) => s.replaceAll("&lt;", "<");
   const inline = (s) => plain(s).split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((part) =>
     part[0] === "`" ? make("code", {}, part.slice(1, -1)) : part.startsWith("**") ? make("strong", {}, part.slice(2, -2)) : part);
@@ -978,16 +1055,18 @@ function renderNote(path, { text, notionLink }) {
   const times = { callouts: [], definitions: [], length: 1 };
   let place = body;
   let list = null;
+  let points = null;
   let section = "";
   let title = path.split("/").at(-1);
   for (const [number, raw] of text.split("\n").entries()) {
     const row = raw.trim();
     const item = /^- `\[([\d:]+)\]` (.*)$/.exec(row);
     if (!item) list = row ? null : list;
+    if (!row.startsWith("- ")) points = null;
     if (!row || row === "</details>") continue;
     if (row.startsWith("# ")) title = plain(row.slice(2));
     else if (row === "<details>") {
-      const details = make("details");
+      const details = make("details", { className: "transcript" });
       body.push(details);
       place = { push: (node) => details.append(node) };
     } else if (row.startsWith("<summary>")) {
@@ -1008,13 +1087,21 @@ function renderNote(path, { text, notionLink }) {
       if (section.includes("Definitions")) (kinds.push("definition"), times.definitions.push(at));
       if (kinds.length && /\bO\s?\([^)]{1,24}\)/.test(item[2])) kinds.push("formula");
       if (!list) place.push((list = make("ol", { className: "lines" })));
-      const line = lineOf(at, plain(item[2]), kinds);
+      const line = lineOf(at, "", kinds);
+      $("p", line).append(...inline(item[2]));
       line.dataset.at = at;
       line.dataset.row = number;
       list.append(line);
     } else if (section.startsWith("Key Concepts") && row.startsWith("- ")) {
       const terms = [...row.matchAll(/`([^`]+)`/g)].map((m) => plain(m[1]));
       place.push(make("ul", { className: "terms" }, ...terms.map((t, i) => make("li", { vars: { "--delay": `${Math.min(i * 22, 280)}ms` } }, t))));
+    } else if (section.includes("Exam Questions") && row.startsWith("- ")) {
+      // An answer stays hidden until it is asked for, so the questions work as a test.
+      if (raw.startsWith("- ")) place.push(make("details", { className: "qa" }, make("summary", {}, plain(row.slice(2).replaceAll("**", "")))));
+      else body.at(-1).append(make("p", {}, ...inline(row.slice(2))));
+    } else if (section && row.startsWith("- ")) {
+      if (!points) place.push((points = make("ul", { className: section === "Quick Revision" ? "points key" : "points" })));
+      points.append(make("li", {}, ...inline(row.slice(2))));
     } else {
       const node = make("p", { className: "quiet" }, ...inline(row.replace(/^- /, "").replace(/^_(.*)_$/, "$1").replace(" | ", ", ")));
       (section ? place : { push: (n) => head.append(n) }).push(node);
@@ -1033,6 +1120,7 @@ function renderNote(path, { text, notionLink }) {
   };
   const edit = make("div", { className: "buttons" },
     make("a", { className: "button back", href: "#notes" }, "All notes"),
+    studyButton(path, exam),
     button("Edit", () => openEditor()),
     button("Rewrite", rewritePanel),
     button("Rename or move", movePanel),
@@ -1043,6 +1131,7 @@ function renderNote(path, { text, notionLink }) {
       await navigator.clipboard.writeText(text);
       flash(b, "Copied");
     }),
+    button("Print or save as PDF", printNote),
     button("Open the file", () => ask("openNote", { path })),
     button("Show in folder", () => ask("revealNote", { path })),
     button("Smaller text", () => resizeText(-1)),
@@ -1143,6 +1232,13 @@ function showSettings(next) {
   $("#route-folder").dataset.on = copying;
   $("#copy-path").textContent = config.folder.path;
   $("#stop-copy").hidden = !copying;
+  $("#route-exam").dataset.on = canStudy();
+  $("#nvidia-form").hidden = settings.nvidiaConnected;
+  $("#nvidia-on").hidden = !settings.nvidiaConnected;
+  $("#local-state").textContent = settings.localModel ? `${settings.localModel} is ready. It works without the internet.`
+    : settings.ollama ? `Works without the internet, and nothing leaves this PC. It needs a one-time download of ${settings.offeredModel}.`
+    : "Install Ollama from ollama.com, then come back here. It works without the internet.";
+  $("#local-get").hidden = Boolean(settings.localModel) || !settings.ollama;
   const notion = settings.notionConnected && Boolean(config.notion.parent);
   $("#route-notion").dataset.on = notion;
   $("#notion-form").hidden = notion;
@@ -1213,6 +1309,42 @@ const pickFor = (button, patch) => (button.onclick = () => busyButton(button, as
 pickFor($("#change-folder"), (output_dir) => ({ output_dir }));
 pickFor($("#pick-copy"), (path) => ({ folder: { path } }));
 $("#stop-copy").onclick = () => change({ folder: { path: "" } });
+
+const nvidiaAnswer = $("#nvidia-answer");
+$("#nvidia-form").onsubmit = (e) => {
+  e.preventDefault();
+  busyButton($("button", e.target), async () => {
+    nvidiaAnswer.textContent = "Asking NVIDIA, this can take a minute";
+    try {
+      await ask("nvidiaConnect", { keys: $("#nvidia-keys").value });
+      $("#nvidia-keys").value = "";
+      nvidiaAnswer.textContent = "Connected.";
+      showSettings(await ask("settings"));
+    } catch (error) {
+      nvidiaAnswer.textContent = error.message;
+    }
+  });
+};
+$("#nvidia-off").onclick = (e) => busyButton(e.target, async () => {
+  await ask("nvidiaDisconnect");
+  nvidiaAnswer.textContent = "Disconnected, and the keys are removed from this PC.";
+  showSettings(await ask("settings"));
+});
+
+function showDownload(percent) {
+  $("#local-progress").hidden = false;
+  $("#local-progress").value = percent;
+  $("#local-state").textContent = `Downloading, ${percent}% done. You can go on using the app.`;
+}
+$("#local-get").onclick = (e) => busyButton(e.target, async () => {
+  $("#local-state").textContent = "Starting the download";
+  try {
+    await ask("downloadModel");
+  } finally {
+    $("#local-progress").hidden = true;
+    showSettings(await ask("settings"));
+  }
+});
 
 const notionAnswer = $("#route-notion .answer");
 $("#notion-form").onsubmit = async (e) => {

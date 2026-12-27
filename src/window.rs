@@ -4,7 +4,7 @@ use crate::app::Signal;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::PathBuf;
 use tao::dpi::LogicalSize;
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::IconExtWindows;
@@ -30,7 +30,7 @@ impl AppWindow {
     pub fn open(
         target: &EventLoopWindowTarget<Signal>,
         proxy: EventLoopProxy<Signal>,
-        data_dir: &Path,
+        web_data: PathBuf,
     ) -> Result<Self> {
         let window = WindowBuilder::new()
             .with_title("LectureNexus")
@@ -40,7 +40,7 @@ impl AppWindow {
             .with_background_color(BOARD)
             .with_window_icon(Icon::from_resource(1, None).ok())
             .build(target)?;
-        let mut context = WebContext::new(Some(data_dir.join("window")));
+        let mut context = WebContext::new(Some(web_data));
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_background_color(BOARD)
             .with_custom_protocol("app".into(), |_, request| serve(&request))

@@ -41,6 +41,13 @@ path = ''
 parent = ''
 auto_send = true
 
+# Exam notes written by a language model: one at NVIDIA if there are keys for it, which live in
+# Windows Credential Manager, or else one on this PC, run by Ollama. Empty names pick for you.
+[exam_notes]
+auto_write = true
+nvidia_model = ''
+local_model = ''
+
 # Global shortcuts. Change one if another app already uses it.
 [hotkeys]
 start = "Ctrl+Alt+R"

@@ -26,6 +26,7 @@ pub struct Config {
     pub models: BTreeMap<String, PathBuf>,
     pub folder: Folder,
     pub notion: Notion,
+    pub exam_notes: ExamNotes,
     pub hotkeys: Hotkeys,
     pub cues: CuePatterns,
 }
@@ -42,6 +43,14 @@ pub struct Notion {
     /// Link to the page that notes are filed under.
     pub parent: String,
     pub auto_send: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExamNotes {
+    pub auto_write: bool,
+    pub nvidia_model: String,
+    pub local_model: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

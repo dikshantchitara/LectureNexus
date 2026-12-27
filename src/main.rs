@@ -10,6 +10,7 @@ mod library;
 mod media;
 mod nlp;
 mod session;
+mod study;
 mod window;
 
 use anyhow::{Context, Result, anyhow};
@@ -48,6 +49,8 @@ enum Command {
     Wav { file: PathBuf },
     /// Rebuild notes from a saved transcript, for example after a crash.
     Notes { transcript: PathBuf },
+    /// Have a language model write exam notes for a note in the notes folder.
+    Exam { note: PathBuf },
 }
 
 fn main() {
@@ -71,7 +74,7 @@ fn run(cli: Cli) -> Result<()> {
     start_logging()?;
     let settings = Settings::load(cli.config.as_deref())?;
     match cli.command {
-        None => app::run(&settings),
+        None => app::run(&settings, cli.config.as_deref()),
         Some(Command::Record { seconds }) => print_saved(transcribe(&settings, |tx, emit| {
             let (cmds, cmd_rx) = bounded(2);
             std::thread::scope(|scope| {
@@ -85,6 +88,11 @@ fn run(cli: Cli) -> Result<()> {
         Some(Command::Wav { file }) => {
             let silence_rms = settings.get().silence_rms;
             print_saved(transcribe(&settings, |tx, _| feed_wav(&file, tx, silence_rms))?)
+        }
+        Some(Command::Exam { note }) => {
+            let cfg = settings.get();
+            let writer = connect::writer::Writer::connect(&cfg.exam_notes)?;
+            print_saved(Some(library::write_exam_notes(&cfg, &writer, &note)?))
         }
         Some(Command::Notes { transcript }) => {
             let saved = session::read_transcript(&transcript)?;

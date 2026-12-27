@@ -64,17 +64,8 @@ impl Notion {
     }
 
     fn with_base(base: &str, token: String, parent: &str, data_dir: &Path) -> Result<Self> {
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build();
         Ok(Self {
-            agent: config.into(),
+            agent: super::https_agent(Duration::from_secs(30)),
             base: base.to_owned(),
             token,
             parent: page_id(parent).context("This does not look like a Notion page link")?,

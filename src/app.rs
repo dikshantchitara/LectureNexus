@@ -3,9 +3,12 @@
 use crate::audio::capture::{self, Cmd};
 use crate::config::{self, Config, Hotkeys, Settings};
 use crate::connect::notion::Notion;
+use crate::connect::nvidia::{self, Nvidia};
+use crate::connect::ollama;
+use crate::connect::writer::{self, Writer};
 use crate::connect::{self, credentials};
 use crate::engine::Engine;
-use crate::events::{Event, Line};
+use crate::events::{Emit, Event, Line};
 use crate::library;
 use crate::media::Video;
 use crate::window::AppWindow;
@@ -19,6 +22,7 @@ use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event as LoopEvent, WindowEvent};
@@ -28,8 +32,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CreateEventW, GetCurrentProcess, INFINITE, SetEvent,
-    SetPriorityClass, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, CreateEventW, GetCurrentProcess, GetCurrentThread, INFINITE,
+    NORMAL_PRIORITY_CLASS, SetEvent, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
@@ -75,12 +80,14 @@ fn next_phase(phase: Phase, cmd: Cmd) -> Option<Phase> {
     }
 }
 
-pub fn run(settings: &Settings) -> Result<()> {
-    let Some(show_requests) = claim_instance()? else { return Ok(()) };
-    // Keep the browser and video player ahead of transcription. The capture thread raises
-    // its own priority.
-    // SAFETY: plain Win32 call on the pseudo-handle of this process.
-    unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+/// `config` is a settings file given on the command line. Each one is an app of its own.
+pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
+    let Some(show_requests) = claim_instance(config)? else { return Ok(()) };
+    let web_data = match config {
+        Some(file) => std::path::absolute(file)?.with_extension("window"),
+        None => config::project_dirs()?.data_local_dir().join("window"),
+    };
+    work_in_background();
 
     let mut event_loop = EventLoopBuilder::<Signal>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -139,6 +146,14 @@ pub fn run(settings: &Settings) -> Result<()> {
         // One at a time, so that two saves of a note cannot race each other.
         scope.spawn(|| {
             for note in export_rx {
+                let note = match auto_study(&settings.get(), &note, &emit) {
+                    Ok(note) => note,
+                    Err(e) => {
+                        tracing::error!("Cannot write exam notes: {e:#}");
+                        emit(Event::Problem { text: format!("Cannot write exam notes: {e:#}") });
+                        note
+                    }
+                };
                 if let Err(e) = auto_send(&settings.get(), &note) {
                     tracing::error!("Cannot send to Notion: {e:#}");
                     emit(Event::Problem { text: format!("Cannot send to Notion: {e:#}") });
@@ -146,21 +161,40 @@ pub fn run(settings: &Settings) -> Result<()> {
             }
         });
 
-        let mut app = App::new(settings, cmds, exports, proxy)?;
+        let mut app = App::new(settings, cmds, exports, proxy, web_data)?;
         event_loop.run_return(|event, target, flow| {
             *flow = match app.handle(event, target) {
                 Next::Wait => ControlFlow::Wait,
                 Next::Exit => ControlFlow::Exit,
             };
         });
+        // Exam notes take minutes, and nobody would see why the app cannot be started again
+        // meanwhile. The plain notes are saved, and exam notes can be written from them later.
+        if WRITING.try_lock().is_err() {
+            std::process::exit(0);
+        }
         // Dropping `app` closes the command channels, which ends the threads.
         Ok(())
     })
 }
 
+/// Keeps the browser and video player ahead of transcription, whose threads belong to Whisper and
+/// can only be slowed down along with the whole process. This thread answers clicks, so it is
+/// lifted back up. The capture thread does the same for itself.
+fn work_in_background() {
+    // SAFETY: plain Win32 calls on the pseudo-handles of this process and thread.
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 /// Makes this the only running copy. If one runs already, asks it to show its window.
-fn claim_instance() -> Result<Option<usize>> {
-    let name: Vec<u16> = "LectureNexus.Show\0".encode_utf16().collect();
+fn claim_instance(config: Option<&Path>) -> Result<Option<usize>> {
+    // Backslashes are not allowed in the name.
+    let own = config.map(|c| c.display().to_string().replace(['\\', '/'], "."));
+    let name = format!("LectureNexus.Show{}\0", own.unwrap_or_default());
+    let name: Vec<u16> = name.encode_utf16().collect();
     // SAFETY: `name` is NUL-terminated and outlives the call. The handle stays open on purpose,
     // because it is what marks the app as running.
     unsafe {
@@ -199,8 +233,10 @@ struct Live {
 struct App<'a> {
     settings: &'a Settings,
     cmds: Sender<Cmd>,
+    /// Finished notes on their way to a language model and Notion.
     exports: Sender<PathBuf>,
     proxy: EventLoopProxy<Signal>,
+    web_data: PathBuf,
     data_dir: PathBuf,
     tray: Tray,
     shortcuts: Shortcuts,
@@ -225,12 +261,14 @@ impl<'a> App<'a> {
         cmds: Sender<Cmd>,
         exports: Sender<PathBuf>,
         proxy: EventLoopProxy<Signal>,
+        web_data: PathBuf,
     ) -> Result<Self> {
         let shortcuts = Shortcuts::new(&settings.get().hotkeys)?;
         Ok(Self {
             settings,
             cmds,
             exports,
+            web_data,
             // Opens the window as soon as the event loop runs.
             data_dir: {
                 let _ = proxy.send_event(Signal::Show);
@@ -308,7 +346,7 @@ impl<'a> App<'a> {
             self.drop_window();
         }
         if self.window.is_none() {
-            match AppWindow::open(target, self.proxy.clone(), &self.data_dir) {
+            match open_window(target, self.proxy.clone(), self.web_data.clone()) {
                 Ok(window) => self.window = Some(window),
                 // The tray and the shortcuts still work without a window.
                 Err(e) => {
@@ -340,6 +378,9 @@ impl<'a> App<'a> {
         };
         let Some(next) = next_phase(self.live.phase, cmd) else { return };
         tracing::info!("{cmd:?}, asked by {source}");
+        if cmd == Cmd::Quit {
+            QUITTING.store(true, Ordering::Relaxed);
+        }
         if self.cmds.try_send(cmd).is_err() {
             self.live.problem = Some("The recorder does not answer. Restart the app.".into());
             if cmd != Cmd::Quit {
@@ -412,6 +453,11 @@ impl<'a> App<'a> {
                 self.live.video = Some(video.clone());
                 self.send(&json!({ "type": "begin" }));
                 return self.refresh();
+            }
+            Event::Downloading { .. } => {}
+            Event::Studying { path, on } => {
+                let path = relative(&self.settings.get().output_dir, path);
+                return self.send(&json!({ "type": "studying", "path": path, "on": on }));
             }
             Event::Lines { lines } => self.lines.extend(lines.iter().cloned()),
             Event::Saved { path, finished } => {
@@ -491,7 +537,10 @@ impl<'a> App<'a> {
                 let (cfg, data) = (self.settings.get(), self.data_dir.clone());
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
-                    let answer = answer(&name, &args, &cfg, &data);
+                    let emit = |event| {
+                        let _ = proxy.send_event(Signal::Worker(event));
+                    };
+                    let answer = answer(&name, &args, &cfg, &data, &emit);
                     let _ = proxy.send_event(Signal::Reply(reply(&id, answer)));
                 });
                 return;
@@ -520,6 +569,10 @@ impl<'a> App<'a> {
         Ok(json!({
             "config": *cfg,
             "shortcutsTaken": self.shortcuts.taken,
+            "ollama": ollama::program().is_some(),
+            "localModel": ollama::installed(&cfg.exam_notes.local_model),
+            "offeredModel": ollama::MODEL,
+            "nvidiaConnected": nvidia::is_connected(),
             "notionConnected": credentials::read(credentials::NOTION)?.is_some(),
             "logFile": self.data_dir.join(crate::LOG),
             "version": env!("CARGO_PKG_VERSION"),
@@ -530,6 +583,19 @@ impl<'a> App<'a> {
 /// Explorer silently opens the Documents folder when a path has a "/" in it.
 fn windows_path(path: &Path) -> String {
     path.display().to_string().replace('/', "\\")
+}
+
+/// Windows gives new processes the priority of their parent, and the page must not be slow.
+fn open_window(
+    target: &EventLoopWindowTarget<Signal>,
+    proxy: EventLoopProxy<Signal>,
+    web_data: PathBuf,
+) -> Result<AppWindow> {
+    // SAFETY: plain Win32 call on the pseudo-handle of this process.
+    unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
+    let window = AppWindow::open(target, proxy, web_data);
+    work_in_background();
+    window
 }
 
 fn reply(id: &Value, answer: Result<Value>) -> Value {
@@ -543,7 +609,7 @@ fn reply(id: &Value, answer: Result<Value>) -> Value {
 }
 
 /// Answers requests that do not touch the app's own state.
-fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path) -> Result<Value> {
+fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) -> Result<Value> {
     let text = |key: &str| args[key].as_str().unwrap_or_default();
     let note = || library::resolve(&cfg.output_dir, text("path"));
     Ok(match name {
@@ -600,6 +666,21 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path) -> Result<Val
             rfd::FileDialog::new().add_filter("Whisper model", &["bin"]).pick_file()
         ),
         "log" => json!(read_end(&data_dir.join(crate::LOG), 200_000)?),
+        "nvidiaConnect" => {
+            let keys = nvidia::find_keys(text("keys"));
+            Nvidia::check(keys.clone())?;
+            credentials::write(credentials::NVIDIA, &keys.join(","))?;
+            Value::Null
+        }
+        "nvidiaDisconnect" => {
+            credentials::delete(credentials::NVIDIA)?;
+            Value::Null
+        }
+        "downloadModel" => {
+            ollama::download(|percent| emit(Event::Downloading { percent }))?;
+            Value::Null
+        }
+        "studyNote" => json!(relative(&cfg.output_dir, &write_exam_notes(cfg, &note()?, emit)?)),
         "notionConnect" => {
             // An empty token means: keep the one that is already stored.
             let token = match text("token").trim() {
@@ -617,6 +698,34 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path) -> Result<Val
         "notionSend" => json!(send_to_notion(cfg, data_dir, &note()?)?),
         _ => return Err(anyhow!("Unknown request {name}")),
     })
+}
+
+/// Free keys only allow a few requests at a time, and this PC can run one model.
+static WRITING: Mutex<()> = Mutex::new(());
+/// The user wants to quit.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+fn write_exam_notes(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
+    let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    emit(Event::Studying { path: note.to_owned(), on: true });
+    let started = Instant::now();
+    let written = Writer::connect(&cfg.exam_notes)
+        .and_then(|writer| library::write_exam_notes(cfg, &writer, note));
+    if let Ok(path) = &written {
+        tracing::info!("Wrote exam notes in {:.0?}: {}", started.elapsed(), path.display());
+        emit(Event::Saved { path: path.clone(), finished: false });
+    }
+    emit(Event::Studying { path: note.to_owned(), on: false });
+    written
+}
+
+/// Turns a finished note into exam notes if that is set up. Returns the note to go on with.
+fn auto_study(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
+    let wanted = cfg.exam_notes.auto_write && !QUITTING.load(Ordering::Relaxed);
+    if !wanted || !writer::is_available(&cfg.exam_notes) {
+        return Ok(note.to_owned());
+    }
+    write_exam_notes(cfg, note, emit)
 }
 
 fn auto_send(cfg: &Config, note: &Path) -> Result<()> {

@@ -51,7 +51,7 @@
 
       <div id="saved" class="saved" role="status" hidden>
         <svg aria-hidden="true" viewBox="0 0 40 32"><path pathLength="1" d="M3 17 L14 28 L37 4"/></svg>
-        <p>Saved as <strong id="saved-title"></strong></p>
+        <p>Saved as <strong id="saved-title"></strong><span id="saved-study"></span></p>
         <a id="saved-open" class="button">Read the notes</a>
       </div>
 
@@ -73,6 +73,7 @@
       <div class="shelf">
         <label class="search"><span class="sr">Search the notes</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
         <div class="buttons small">
+          <button id="study-all" hidden>Exam notes for all</button>
           <button id="fold">Close all</button>
           <button id="browse">Open in Explorer</button>
         </div>
@@ -93,6 +94,26 @@
           <div class="buttons"><button id="open-folder">Open the folder</button><button id="change-folder">Change</button></div>
         </div>
       </div>
+      <div class="route" id="route-exam">
+        <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
+        <div>
+          <h2>Exam notes</h2>
+          <p>A language model reads the transcript and writes a short revision sheet, with likely questions. NVIDIA is asked first. If it cannot help, the model on this PC takes over.</p>
+          <h3>NVIDIA</h3>
+          <form id="nvidia-form">
+            <label>Free keys from build.nvidia.com<textarea id="nvidia-keys" class="secret" rows="3" autocomplete="off" spellcheck="false" placeholder="nvapi-…"></textarea></label>
+            <p class="quiet">Paste one or more, or your whole .env text. The transcript of a lecture is sent to NVIDIA. The keys stay in Windows Credential Manager.</p>
+            <button class="primary">Connect NVIDIA</button>
+          </form>
+          <div id="nvidia-on" class="buttons"><button id="nvidia-off">Disconnect NVIDIA</button></div>
+          <p class="answer" id="nvidia-answer" role="status"></p>
+          <h3>On this PC</h3>
+          <p id="local-state"></p>
+          <button id="local-get">Download the model, 3.3 GB</button>
+          <progress id="local-progress" max="100" hidden aria-label="Download"></progress>
+          <label class="check"><input type="checkbox" data-setting="exam_notes.auto_write"> Write them after every lecture</label>
+        </div>
+      </div>
       <div class="route" id="route-folder">
         <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
         <div>
@@ -106,7 +127,7 @@
         <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
         <div>
           <h2>Notion</h2>
-          <p>Makes one page per channel with a page per lecture inside. This is the only part of the app that uses the internet.</p>
+          <p>Makes one page per channel with a page per lecture inside. It needs the internet.</p>
           <form id="notion-form">
             <ol class="steps">
               <li>At notion.so/my-integrations, create an integration and copy its secret.</li>
