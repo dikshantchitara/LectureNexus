@@ -545,18 +545,19 @@ async function lectureSaved({ path, finished }) {
   $("#saved-title").textContent = path.split("/").at(-1).replace(/\.md$/, "");
   $("#saved-open").href = noteLink(path);
   if (live.phase !== "idle") return;
-  // The eraser takes what does not matter. The marked lines stay and become the note.
-  const plain = $$("#lines .line:not([data-marked])").slice(-24);
-  $$("#lines .line:not([data-marked])").slice(0, -24).forEach((l) => l.remove());
+  // The page is wiped for the next recording.
+  const old = $$("#lines .line");
+  old.slice(0, -24).forEach((line) => line.remove());
+  const seen = old.slice(-24);
   if (!calm.matches && !$("#record").hidden) {
-    plain.forEach((line, i) => {
+    seen.forEach((line, i) => {
       line.style.setProperty("--delay", `${i * 22}ms`);
       line.classList.add("wiped");
     });
-    await new Promise((done) => setTimeout(done, plain.length ? 560 + plain.length * 22 : 0));
+    await new Promise((done) => setTimeout(done, seen.length ? 560 + seen.length * 22 : 0));
   }
-  plain.forEach((line) => line.remove());
-  $("#saved").hidden = false;
+  seen.forEach((line) => line.remove());
+  $("#saved").hidden = live.phase !== "idle";
 }
 
 // ---------- Notes ----------

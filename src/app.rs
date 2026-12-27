@@ -518,7 +518,10 @@ impl<'a> App<'a> {
             }
             "ready" => {
                 self.send(&json!({ "type": "begin" }));
-                self.send(&json!({ "type": "lines", "lines": self.lines }));
+                // A finished recording is found under Notes, not on the page for the next one.
+                if self.live.phase != Phase::Idle || self.live.busy {
+                    self.send(&json!({ "type": "lines", "lines": self.lines }));
+                }
                 self.send_all_levels();
                 self.refresh();
                 self.describe_settings()
