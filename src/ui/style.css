@@ -318,8 +318,11 @@ main > #log { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1f
 
 @media print {
   :root { color-scheme: light; --color-board: white; --color-board-up: white; --color-board-down: white; --color-chalk: black; --color-dust: black; --color-rule: silver; }
-  html, body, main, main > section, .reader { display: block !important; height: auto !important; max-width: none !important; overflow: visible !important; padding: 0 !important; background: var(--color-board); color: var(--color-chalk); }
+  html, body, main, main > #notes, .reader { display: block !important; height: auto !important; max-width: none !important; overflow: visible !important; padding: 0 !important; background: var(--color-board); color: var(--color-chalk); }
   body > :not(main), main > section:not(#notes), .shelf, .reader .buttons, .reader .track, .panel, .turn, .edit-tools, details.transcript, .qa summary::before { display: none !important; }
+  /* The window paints page margins green, so the page has none and the text keeps its distance. */
+  @page { margin: 0; }
+  main .reader { padding: 14mm !important; box-decoration-break: clone; }
   .reader li, .qa { break-inside: avoid; }
   .reader h2, .reader h3 { break-after: avoid; }
 }
