@@ -232,6 +232,14 @@ fn blocks(markdown: &str) -> (Vec<Value>, Vec<Value>) {
             notes.push(block("heading_3", text(heading)));
         } else if let Some(heading) = line.strip_prefix("## ") {
             notes.push(block("heading_2", text(heading)));
+        } else if let Some((done, task)) = line
+            .strip_prefix("- [ ] ")
+            .map(|t| (false, t))
+            .or_else(|| line.strip_prefix("- [x] ").map(|t| (true, t)))
+        {
+            let mut item = block("to_do", inline(task));
+            item["to_do"]["checked"] = json!(done);
+            notes.push(item);
         } else {
             let content = line.strip_prefix("- ").map_or(line.trim_matches('_'), |l| l);
             let kind = if line.starts_with("- ") { "bulleted_list_item" } else { "paragraph" };

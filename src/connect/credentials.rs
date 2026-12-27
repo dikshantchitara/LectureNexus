@@ -9,7 +9,6 @@ use windows::Win32::Security::Credentials::{
 use windows::core::{HSTRING, PWSTR};
 
 pub const NOTION: &str = "LectureNexus/Notion";
-pub const NVIDIA: &str = "LectureNexus/NVIDIA";
 
 pub fn write(name: &str, secret: &str) -> Result<()> {
     let target = HSTRING::from(name);

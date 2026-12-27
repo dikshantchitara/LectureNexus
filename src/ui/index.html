@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LectureNexus</title>
-  <meta name="description" content="Records lectures and writes the notes.">
+  <meta name="description" content="Records lectures and meetings and writes the notes.">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -14,6 +14,7 @@
     <nav aria-label="Main">
       <a href="#record">Record</a>
       <a href="#notes">Notes</a>
+      <a href="#ai">AI</a>
       <a href="#connect">Connect</a>
       <a href="#settings">Settings</a>
       <a href="#log">Log</a>
@@ -39,7 +40,20 @@
       </div>
 
       <div class="controls">
-        <fieldset id="language" class="choice"><legend>The teacher speaks</legend></fieldset>
+        <div class="setup">
+          <fieldset id="kind" class="choice"><legend>This is a</legend>
+            <label><input type="radio" name="kind" value="exam"><span>Lecture</span></label>
+            <label><input type="radio" name="kind" value="meeting"><span>Meeting</span></label>
+            <label><input type="radio" name="kind" value="summary"><span>Talk or video</span></label>
+          </fieldset>
+          <fieldset id="language" class="choice"><legend>They speak</legend></fieldset>
+          <label class="listen"><span>Listen to</span>
+            <select data-setting="listen">
+              <option value="pc">This PC</option>
+              <option value="both">This PC and my microphone</option>
+              <option value="mic">Only my microphone</option>
+            </select></label>
+        </div>
         <div class="buttons live-only">
           <button id="pause">Pause</button>
           <button id="save">Save now</button>
@@ -47,7 +61,17 @@
         </div>
       </div>
 
+      <p id="consent" class="quiet idle-only" hidden>Tell everyone in the call that you record it. In many places the law asks for that.</p>
       <label class="check auto"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
+      <div class="import idle-only">
+        <button id="import">Make notes from a file</button>
+        <p class="quiet">Any audio or video recording on this PC</p>
+      </div>
+      <div id="importing" class="importing" role="status" hidden>
+        <p id="import-name"></p>
+        <progress id="import-progress" max="100" aria-label="File progress"></progress>
+        <button id="import-stop">Stop</button>
+      </div>
 
       <div id="saved" class="saved" role="status" hidden>
         <svg aria-hidden="true" viewBox="0 0 40 32"><path pathLength="1" d="M3 17 L14 28 L37 4"/></svg>
@@ -56,9 +80,9 @@
       </div>
 
       <ul class="legend live-only" aria-label="What the marks mean">
-        <li data-kind="alert"><span>Important</span> <b>0</b></li>
-        <li data-kind="definition"><span>Definition</span> <b>0</b></li>
-        <li data-kind="formula"><span>O(n) or formula</span> <b>0</b></li>
+        <li data-kind="alert"><span></span> <b>0</b></li>
+        <li data-kind="definition"><span></span> <b>0</b></li>
+        <li data-kind="formula"><span></span> <b>0</b></li>
       </ul>
       <p id="waiting" class="quiet live-only">The first lines appear after about 20 seconds of speech. You can close this window, recording goes on in the tray.</p>
       <ol id="lines" class="lines" aria-live="off"></ol>
@@ -73,7 +97,7 @@
       <div class="shelf">
         <label class="search"><span class="sr">Search the notes</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
         <div class="buttons small">
-          <button id="study-all" hidden>Exam notes for all</button>
+          <button id="study-all" hidden>AI notes for all</button>
           <button id="fold">Close all</button>
           <button id="browse">Open in Explorer</button>
         </div>
@@ -82,9 +106,56 @@
       <article id="reader" class="reader" tabindex="-1"></article>
     </section>
 
+    <section id="ai" aria-labelledby="ai-title" hidden>
+      <h1 id="ai-title">Who writes your notes</h1>
+      <p class="lead" id="ai-chain"></p>
+
+      <label class="row"><span>Write with<small>If it cannot help, the next one takes over by itself</small></span>
+        <select id="ai-service"></select></label>
+
+      <h2>Add a key</h2>
+      <form id="key-form">
+        <div class="pick">
+          <label>Service<select id="key-service"></select></label>
+          <button type="button" id="key-page">Get a key</button>
+        </div>
+        <label id="key-url-row" hidden>Address of the service<input id="key-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://…/v1"></label>
+        <label id="key-model-row" hidden>Model, if you know its name<input id="key-model" autocomplete="off" spellcheck="false"></label>
+        <label>Your key<textarea id="key-text" class="secret" rows="2" autocomplete="off" spellcheck="false"></textarea></label>
+        <p class="quiet">Paste several to have backups. Keys stay in Windows Credential Manager on this PC. The text of your recordings goes to the service, the sound never does.</p>
+        <button class="primary">Test and add</button>
+      </form>
+      <ul id="trials" class="trials" aria-live="polite"></ul>
+      <p class="answer" id="key-answer" role="status"></p>
+
+      <div id="services"></div>
+
+      <h2>On this PC</h2>
+      <p id="local-state"></p>
+      <div class="buttons"><button id="local-get">Download the model, 3.3 GB</button><button id="local-page">Get Ollama</button></div>
+      <progress id="local-progress" max="100" hidden aria-label="Download"></progress>
+
+      <h2>How to write</h2>
+      <label class="row"><span>Language of the notes</span>
+        <select data-setting="exam_notes.language">
+          <option value="english">Simple English</option>
+          <option value="hinglish">Hinglish</option>
+          <option value="hindi">Hindi</option>
+          <option value="spoken">As it is spoken</option>
+        </select></label>
+      <label class="row"><span>Length</span>
+        <select data-setting="exam_notes.length">
+          <option value="short">Short, for a last look</option>
+          <option value="normal">Normal</option>
+          <option value="full">Full, with every detail</option>
+        </select></label>
+      <label class="check"><input type="checkbox" data-setting="exam_notes.auto_write"> Write them after every recording</label>
+      <label class="check"><input type="checkbox" data-setting="exam_notes.double_check"> Check online notes against the recording, which takes twice as long</label>
+    </section>
+
     <section id="connect" aria-labelledby="connect-title" hidden>
       <h1 id="connect-title">Where your notes go</h1>
-      <p class="lead">Every lecture becomes a Markdown file. It can also travel on from there.</p>
+      <p class="lead">Every recording becomes a Markdown file. It can also travel on from there.</p>
       <div class="route" data-on="true">
         <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
         <div>
@@ -92,26 +163,6 @@
           <p>Filed by channel, one file per video.</p>
           <p class="path" id="output-path"></p>
           <div class="buttons"><button id="open-folder">Open the folder</button><button id="change-folder">Change</button></div>
-        </div>
-      </div>
-      <div class="route" id="route-exam">
-        <svg class="wire" aria-hidden="true" viewBox="0 0 60 60"><path pathLength="1" d="M2 30 C 18 20, 40 40, 58 30"/></svg>
-        <div>
-          <h2>Exam notes</h2>
-          <p>A language model reads the transcript and writes a short revision sheet, with likely questions. NVIDIA is asked first. If it cannot help, the model on this PC takes over.</p>
-          <h3>NVIDIA</h3>
-          <form id="nvidia-form">
-            <label>Free keys from build.nvidia.com<textarea id="nvidia-keys" class="secret" rows="3" autocomplete="off" spellcheck="false" placeholder="nvapi-…"></textarea></label>
-            <p class="quiet">Paste one or more, or your whole .env text. The transcript of a lecture is sent to NVIDIA. The keys stay in Windows Credential Manager.</p>
-            <button class="primary">Connect NVIDIA</button>
-          </form>
-          <div id="nvidia-on" class="buttons"><button id="nvidia-off">Disconnect NVIDIA</button></div>
-          <p class="answer" id="nvidia-answer" role="status"></p>
-          <h3>On this PC</h3>
-          <p id="local-state"></p>
-          <button id="local-get">Download the model, 3.3 GB</button>
-          <progress id="local-progress" max="100" hidden aria-label="Download"></progress>
-          <label class="check"><input type="checkbox" data-setting="exam_notes.auto_write"> Write them after every lecture</label>
         </div>
       </div>
       <div class="route" id="route-folder">
@@ -152,34 +203,59 @@
       <h1 id="settings-title">Settings</h1>
       <p class="lead">Changes are saved as you make them. <span id="settings-saved" role="status"></span></p>
 
-      <h2>Notes</h2>
+      <h2>Recording</h2>
       <label class="check"><input type="checkbox" data-setting="follow_video"> Start a new note for each video, named after it</label>
-      <label class="row"><span>How much to keep<small>Share of the sentences that make it into the notes</small></span>
-        <span class="slider"><input type="range" min="10" max="60" step="1" data-setting="summary_ratio" data-scale="100"><output></output></span></label>
-      <label class="row"><span>Save while recording<small>Minutes between saves, 0 for only at the end</small></span>
-        <input type="number" min="0" max="120" step="1" required data-setting="autosave_minutes"></label>
+      <label class="check"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
+      <label class="row"><span>Save while recording</span>
+        <select data-setting="autosave_minutes">
+          <option value="1">Every minute</option>
+          <option value="5">Every 5 minutes</option>
+          <option value="15">Every 15 minutes</option>
+          <option value="0">Only at the end</option>
+        </select></label>
+      <label class="row"><span>The sound around you<small>Choose a louder one if noise turns into words. From the next recording on</small></span>
+        <select data-setting="silence_rms">
+          <option value="0.0005">Clean</option>
+          <option value="0.002">Some noise</option>
+          <option value="0.006">Noisy</option>
+        </select></label>
+      <label class="row"><span>Work of this PC<small>Choose less if videos or games stutter meanwhile</small></span>
+        <select data-setting="threads">
+          <option value="0">Automatic</option>
+          <option value="1">Very little, slow</option>
+          <option value="2">Little</option>
+          <option value="6">A lot, fast</option>
+        </select></label>
+
+      <h2>Notes without AI</h2>
+      <label class="row"><span>How much to keep</span>
+        <select data-setting="summary_ratio">
+          <option value="0.15">The most important lines</option>
+          <option value="0.27">A good overview</option>
+          <option value="0.45">Most of it</option>
+        </select></label>
 
       <h2>Shortcuts</h2>
-      <p class="quiet">They work while the video is in front. Select one and press the new keys.</p>
+      <p class="quiet">They work while another program is in front. Select one and press the new keys.</p>
       <div class="row"><span>Start or resume</span><button class="keys" data-hotkey="start"></button></div>
       <div class="row"><span>Pause</span><button class="keys" data-hotkey="pause"></button></div>
-      <div class="row"><span>Save now<small>While paused, finishes the lecture</small></span><button class="keys" data-hotkey="export"></button></div>
+      <div class="row"><span>Save now<small>While paused, finishes the recording</small></span><button class="keys" data-hotkey="export"></button></div>
 
-      <h2>Speech</h2>
-      <div id="models"></div>
-      <form id="add-model" class="row"><span>Add a language<small>Needs a Whisper model file in GGML format, and the language’s code, such as de or hi</small></span>
-        <span class="pair"><input id="model-code" aria-label="Language code" placeholder="de" pattern="[a-z]{2,3}" required size="4"><button>Choose the file</button></span></form>
-      <label class="row"><span>Processor threads<small>0 picks a number that leaves the video running smoothly</small></span>
-        <input type="number" min="0" max="64" step="1" required data-setting="threads"></label>
-      <label class="row"><span>Ignore sound quieter than<small>Raise it if noise turns into words. From the next recording on</small></span>
-        <input type="number" min="0" max="0.5" step="0.0001" required data-setting="silence_rms"></label>
-
-      <h2>Phrases that mark a line</h2>
-      <p class="quiet">One per line. These are regular expressions, and capitals do not matter.</p>
-      <label class="block">Important<textarea rows="5" spellcheck="false" data-setting="cues.alert"></textarea></label>
-      <label class="block">Definition<textarea rows="5" spellcheck="false" data-setting="cues.definition"></textarea></label>
-      <label class="block">Complexity<textarea rows="5" spellcheck="false" data-setting="cues.complexity"></textarea></label>
-      <label class="block">Formula<textarea rows="5" spellcheck="false" data-setting="cues.formula"></textarea></label>
+      <details class="advanced">
+        <summary>Advanced</summary>
+        <h2>Speech models</h2>
+        <div id="models"></div>
+        <form id="add-model" class="row"><span>Add a language<small>Needs a Whisper model file in GGML format, and the language’s code, such as de or hi</small></span>
+          <span class="pair"><input id="model-code" aria-label="Language code" placeholder="de" pattern="[a-z]{2,3}" required size="4"><button>Choose the file</button></span></form>
+        <h2>Phrases that mark a line</h2>
+        <p class="quiet">One per line. These are regular expressions, and capitals do not matter.</p>
+        <label class="block">Important<textarea rows="5" spellcheck="false" data-setting="cues.alert"></textarea></label>
+        <label class="block">Definition<textarea rows="5" spellcheck="false" data-setting="cues.definition"></textarea></label>
+        <label class="block">Complexity<textarea rows="5" spellcheck="false" data-setting="cues.complexity"></textarea></label>
+        <label class="block">Formula<textarea rows="5" spellcheck="false" data-setting="cues.formula"></textarea></label>
+        <label class="block">Tasks in meetings<textarea rows="5" spellcheck="false" data-setting="cues.action"></textarea></label>
+        <label class="block">Decisions in meetings<textarea rows="5" spellcheck="false" data-setting="cues.decision"></textarea></label>
+      </details>
       <p class="quiet" id="version"></p>
     </section>
 

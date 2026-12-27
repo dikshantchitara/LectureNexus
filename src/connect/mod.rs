@@ -1,9 +1,11 @@
-//! Optional copies of the notes in other apps. Off until the user sets them up.
+//! Everything outside this app: language models, and copies of the notes in other apps. The online
+//! ones are off until the user sets them up.
 
 pub mod credentials;
+pub mod keys;
 pub mod notion;
-pub mod nvidia;
 pub mod ollama;
+pub mod service;
 pub mod writer;
 
 use anyhow::{Context, Result, ensure};

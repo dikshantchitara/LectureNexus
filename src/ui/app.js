@@ -30,7 +30,9 @@ const handlers = {
   lines: ({ lines }) => addLines(lines),
   levels: ({ values, total }) => voice.add(values, total),
   saved: lectureSaved,
-  studying: ({ path, on }) => showStudying(on ? path : null),
+  studying: ({ path, on, percent }) => showStudying(on ? path : null, percent),
+  tested: showTrial,
+  importing: showImport,
   downloading: ({ percent }) => showDownload(percent),
   closing: closeCurtain,
 };
@@ -62,8 +64,12 @@ function clock(seconds) {
 }
 
 let ownProblem = false;
+let fading;
 function showProblem(text) {
   const banner = $("#problem");
+  // It covers a part of the page. While nothing is recorded, the log is enough after a while.
+  clearTimeout(fading);
+  if (text) fading = setTimeout(() => live.phase === "idle" && !banner.matches(":hover, :focus-within") && $("button", banner).click(), 15000);
   if (text) {
     banner.hidden = false;
     $("p", banner).textContent = text;
@@ -242,11 +248,18 @@ function formulaRange(line, text) {
   return range;
 }
 
-const kindsOf = (cues) => [
+/** What the three chalks mark in each kind of recording. */
+const MARKS = {
+  exam: { alert: "Important", definition: "Definition", formula: "O(n) or formula" },
+  meeting: { alert: "Decision", formula: "To do" },
+  summary: { alert: "Important", definition: "Definition", formula: "Number or formula" },
+};
+const kindNow = () => settings?.config.kind ?? "exam";
+const kindsOf = (cues) => (kindNow() === "meeting" ? [cues.decision && "alert", cues.action && "formula"] : [
   cues.alert && "alert",
   cues.definition && "definition",
   (cues.complexity || cues.formula) && "formula",
-].filter(Boolean);
+]).filter(Boolean);
 
 function lineOf(seconds, text, kinds) {
   const line = make("li", { className: "line" }, make("time", {}, clock(seconds)), make("p", {}, text));
@@ -384,6 +397,11 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- Recording ----------
 
+const IDLE = {
+  exam: ["Play your lecture, then press start", "It listens and writes the notes for you."],
+  meeting: ["Join your meeting, then press start", "Decisions and to-dos are written down for you."],
+  summary: ["Play anything, then press start", "Podcasts, interviews and videos become a summary."],
+};
 let live = { phase: "idle", busy: false, elapsed: 0, video: null, problem: null };
 let liveAt = 0;
 let counts = {};
@@ -405,12 +423,12 @@ function showLive(next) {
   const active = live.phase !== "idle";
   const writing = !active && live.busy && $("#lines").childElementCount + before.elapsed > 0 && live.elapsed > 0;
   $("#record-title").textContent = live.video && (active || writing) ? live.video.title
-    : active ? "Listening" : writing ? "Writing your notes" : "Play your lecture, then press start";
+    : active ? "Listening" : writing ? "Writing your notes" : IDLE[kindNow()][0];
   $("#record-sub").textContent = writing && live.video ? "Writing your notes"
     : active && live.video ? live.video.author || "Notes are filed under this video"
-    : active ? "No video title yet, so this is filed by date"
+    : active ? (kindNow() === "meeting" ? "Filed under Meetings" : "No video title yet, so this is filed by date")
     : writing ? "The last words are still being written down"
-    : "It listens to this PC’s sound and writes the notes for you.";
+    : IDLE[kindNow()][1];
   $("#pause").textContent = live.phase === "paused" ? "Resume" : "Pause";
   if (live.phase === "paused" && before.phase === "recording") voice.relax();
   if (!live.busy) $("#save").textContent = "Save now";
@@ -749,7 +767,8 @@ const editRows = (change) => {
   return saveNote(rows.join("\n")).catch(fail);
 };
 const oneRow = (text) => text.replace(/\s+/g, " ").trim().replaceAll("<", "&lt;");
-const STAMPED = /^- `\[([\d:]+)\]` /;
+/** The start of a line with a time, and with a box to tick if it is a task. */
+const STAMPED = /^- (?:\[([ x])\] )?`\[([\d:]+)\]` /;
 const secondsOf = (stamp) => stamp.split(":").reduce((t, p) => t * 60 + Number(p), 0);
 
 /** Copies a line to the important ones, in time order. */
@@ -761,11 +780,11 @@ function markImportant(rows, row) {
     rows.splice(at, 0, "## ⚡ High-Priority Interview & Exam Callouts", "");
     if (row >= at) row += 2;
   }
-  const line = rows[row];
+  const line = rows[row].replace(/^- \[[ x]\] /, "- ");
   if (rows[at + 1]?.trim() === "_None found._") rows.splice(at + 1, 1);
-  const time = secondsOf(STAMPED.exec(line)[1]);
+  const time = secondsOf(STAMPED.exec(line)[2]);
   let to = at + 1;
-  while (STAMPED.test(rows[to] ?? "") && secondsOf(STAMPED.exec(rows[to])[1]) <= time) {
+  while (STAMPED.test(rows[to] ?? "") && secondsOf(STAMPED.exec(rows[to])[2]) <= time) {
     if (rows[to] === line) return;
     to++;
   }
@@ -881,24 +900,26 @@ function panel(name, ...children) {
   if (open?.dataset.name === name) return null;
   const form = make("form", { className: "panel", data: { name } }, ...children);
   $("#reader header").append(form);
-  $("input", form)?.focus();
+  $("input", form)?.focus({ preventScroll: true });
+  form.scrollIntoView({ block: "nearest", behavior: calm.matches ? "instant" : "smooth" });
   return form;
 }
 
 function rewritePanel() {
   const { path, edited } = note;
-  const range = make("input", { type: "range", min: 10, max: 60, value: Math.round(settings.config.summary_ratio * 100), "aria-label": "How much to keep" });
-  const output = make("output", {}, `${range.value}%`);
-  range.oninput = () => (output.textContent = `${range.value}%`);
+  const how = select({
+    exam: "With AI, for an exam", meeting: "With AI, as meeting minutes", summary: "With AI, as a summary",
+    0.15: "Without AI, only the main lines", 0.27: "Without AI, a good overview", 0.45: "Without AI, most of it",
+  });
   const go = make("button", { className: "primary" }, "Rewrite the notes");
-  const form = panel("rewrite", make("p", {}, "Makes the notes again from the transcript. Keep less for a quick revision, or more for detail."),
-    make("span", { className: "slider" }, range, output),
-    make("p", { className: "quiet", hidden: !edited }, "This replaces your edits. Undo brings them back."), go);
+  const form = panel("rewrite", make("label", {}, "Make the notes again from the transcript", how),
+    make("p", { className: "quiet", hidden: !edited }, "Notes without AI replace your edits, and Undo brings them back. Notes with AI go into a new file."), go);
   if (form) form.onsubmit = (e) => {
     e.preventDefault();
+    if (how.value in IDLE) return studyNote(path, how.value);
     busyButton(go, async () => {
       const before = note.text;
-      await ask("rewriteNote", { path, ratio: range.value / 100 });
+      await ask("rewriteNote", { path, ratio: Number(how.value) });
       note.undo.push(before);
       await openNote(path);
       showLibrary();
@@ -906,46 +927,138 @@ function rewritePanel() {
   };
 }
 
+/** Questions are answered from the transcript, and each answer leads to the place it comes from. */
+function askPanel() {
+  const { path } = note;
+  const question = make("input", { placeholder: "What was said about…" });
+  const go = make("button", { className: "primary" }, "Ask");
+  const answers = make("div", { className: "answers", "aria-live": "polite" });
+  const form = panel("ask", make("label", {}, "Ask about this recording", question), go, answers);
+  if (form) form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!canStudy()) return (location.hash = "#ai");
+    const text = question.value.trim();
+    if (!text) return;
+    const reply = make("p", { className: "quiet studying" }, "Looking through the transcript");
+    answers.prepend(make("div", {}, make("h3", {}, text), reply));
+    question.value = "";
+    go.disabled = true;
+    try {
+      const { answer, starts } = await ask("askNote", { path, question: text });
+      reply.className = "";
+      reply.textContent = answer;
+      const places = starts.map((at) => {
+        const jump = make("button", { type: "button" }, clock(at));
+        jump.onclick = () => showInTranscript(at);
+        return jump;
+      });
+      reply.after(make("div", { className: "buttons small" }, ...places));
+    } catch (error) {
+      reply.className = "taken";
+      reply.textContent = error.message;
+    } finally {
+      go.disabled = false;
+    }
+  };
+}
+
+/** Opens the transcript at the last line that starts by then. */
+function showInTranscript(seconds) {
+  const transcript = $("#reader .transcript");
+  if (!transcript) return;
+  transcript.open = true;
+  const line = $$(".line", transcript).findLast((l) => Number(l.dataset.at) <= seconds) ?? $(".line", transcript);
+  line?.scrollIntoView({ block: "center", behavior: calm.matches ? "instant" : "smooth" });
+  line?.classList.remove("found");
+  void line?.offsetWidth;
+  line?.classList.add("found");
+}
+
+function exportPanel() {
+  const { path } = note;
+  const save = (label, form) => {
+    const b = make("button", { type: "button" }, label);
+    b.onclick = () => busyButton(b, async () => {
+      if (await ask("exportNote", { path, form })) b.textContent = "Saved";
+    });
+    return b;
+  };
+  const copy = make("button", { type: "button" }, "Copy for Word or email");
+  copy.onclick = () => busyButton(copy, async () => {
+    await copyFormatted();
+    copy.textContent = "Copied, now paste it";
+  });
+  const print = make("button", { type: "button" }, "Print or save as PDF");
+  print.onclick = printNote;
+  const simple = (label, work) => {
+    const b = make("button", { type: "button" }, label);
+    b.onclick = () => busyButton(b, work);
+    return b;
+  };
+  panel("export", make("div", { className: "buttons" }, print, copy,
+    save("Flashcards for Anki or Excel", "cards"), save("Subtitles", "srt"), save("Markdown", "md"),
+    simple("Open the file", () => ask("openNote", { path })), simple("Show in folder", () => ask("revealNote", { path }))));
+}
+
+/** The note without the transcript and the app's own buttons, as formatted text. */
+async function copyFormatted() {
+  const page = $("#reader").cloneNode(true);
+  $$(".buttons, .panel, .track, .turn, .transcript, .mark, .edit-tools, svg", page).forEach((n) => n.remove());
+  $$("details", page).forEach((d) => d.replaceWith(...[...d.children].map((c) => make(c.tagName === "SUMMARY" ? "h4" : "p", {}, c.textContent))));
+  $$("time", page).forEach((t) => t.replaceWith(`${t.textContent} `));
+  $$("input", page).forEach((i) => i.replaceWith(i.checked ? "Done: " : ""));
+  $$("li p", page).forEach((p) => p.replaceWith(...p.childNodes));
+  $$("*", page).forEach((n) => [...n.attributes].forEach((a) => n.removeAttribute(a.name)));
+  await navigator.clipboard.write([new ClipboardItem({
+    "text/html": new Blob([page.innerHTML], { type: "text/html" }),
+    "text/plain": new Blob([page.innerText], { type: "text/plain" }),
+  })]);
+}
+
 /** The note that a language model is working on. */
 let studying = null;
 let studyingAll = false;
-function showStudying(path) {
+function showStudying(path, percent = 0) {
   if (studying && !path && $("#saved-open").href.endsWith(noteLink(studying))) $("#saved-study").textContent = "";
   studying = path;
-  if (path && $("#saved-open").href.endsWith(noteLink(path))) $("#saved-study").textContent = ". Writing the exam notes";
+  const share = percent ? `, ${percent}%` : "";
+  if (path && $("#saved-open").href.endsWith(noteLink(path))) $("#saved-study").textContent = `. The AI is writing${share}`;
   for (const link of $$("#library .note")) link.classList.toggle("studying", link.dataset.path === path);
   const b = $("#reader .study");
   if (b) {
     const here = path === openPath;
     b.disabled = here;
     b.classList.toggle("studying", here);
-    b.textContent = here ? "Writing exam notes" : b.dataset.label;
+    b.textContent = here ? `Writing${share}` : b.dataset.label;
   }
   const left = library.filter((n) => !n.exam && !n.edited).length;
   $("#study-all").hidden = !studyingAll && (left < 2 || !canStudy());
-  $("#study-all").textContent = studyingAll ? `Stop, ${left} left` : "Exam notes for all";
+  $("#study-all").textContent = studyingAll ? `Stop, ${left} left` : "AI notes for all";
 }
-const canStudy = () => Boolean(settings?.nvidiaConnected || settings?.localModel);
+const canStudy = () => Boolean(settings?.canWrite);
+
+/** `style` is for a note that is taken for another kind of recording. */
+async function studyNote(path, style = null) {
+  if (!canStudy()) return (location.hash = "#ai");
+  const before = note.text;
+  showStudying(path);
+  try {
+    const to = await ask("studyNote", { path, style });
+    if (openPath !== path) return;
+    if (to !== path) return location.replace(noteLink(to));
+    note.undo.push(before);
+    await openNote(path);
+  } catch (error) {
+    fail(error);
+  } finally {
+    showStudying(null);
+  }
+}
 
 function studyButton(path, exam) {
-  const label = exam ? "Write exam notes again" : "Write exam notes";
+  const label = exam ? "Write again with AI" : "Write with AI";
   const b = make("button", { className: exam ? "study" : "study primary", data: { label } }, label);
-  b.onclick = async () => {
-    if (!canStudy()) return (location.hash = "#connect");
-    const before = note.text;
-    showStudying(path);
-    try {
-      const to = await ask("studyNote", { path });
-      if (openPath !== path) return;
-      if (to !== path) return location.replace(noteLink(to));
-      note.undo.push(before);
-      await openNote(path);
-    } catch (error) {
-      fail(error);
-    } finally {
-      showStudying(null);
-    }
-  };
+  b.onclick = () => studyNote(path);
   if (studying === path) queueMicrotask(() => showStudying(path));
   return b;
 }
@@ -1045,7 +1158,7 @@ function resizeText(step) {
 }
 
 /** Turns a notes file into the page. It only needs to know the Markdown that this app writes. */
-function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam notes:** ") }) {
+function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam notes):\*\* /.test(text) }) {
   const plain = (s) => s.replaceAll("&lt;", "<");
   const inline = (s) => plain(s).split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((part) =>
     part[0] === "`" ? make("code", {}, part.slice(1, -1)) : part.startsWith("**") ? make("strong", {}, part.slice(2, -2)) : part);
@@ -1060,7 +1173,7 @@ function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam n
   let title = path.split("/").at(-1);
   for (const [number, raw] of text.split("\n").entries()) {
     const row = raw.trim();
-    const item = /^- `\[([\d:]+)\]` (.*)$/.exec(row);
+    const item = STAMPED.exec(row);
     if (!item) list = row ? null : list;
     if (!row.startsWith("- ")) points = null;
     if (!row || row === "</details>") continue;
@@ -1080,15 +1193,23 @@ function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam n
       const [, stamp, name] = /^### \[([\d:]+)\] (.*)$/.exec(row) ?? [null, "", row.slice(4)];
       place.push(make("h3", {}, stamp ? `${plain(name)}, from ${stamp}` : plain(name)));
     } else if (item) {
-      const at = secondsOf(item[1]);
+      const at = secondsOf(item[2]);
+      const words = row.slice(item[0].length);
       times.length = Math.max(times.length, at);
       const kinds = [];
-      if (section.includes("Callouts")) (kinds.push("alert"), times.callouts.push(at));
+      if (/Callouts|Decisions/.test(section)) (kinds.push("alert"), times.callouts.push(at));
       if (section.includes("Definitions")) (kinds.push("definition"), times.definitions.push(at));
-      if (kinds.length && /\bO\s?\([^)]{1,24}\)/.test(item[2])) kinds.push("formula");
+      if (kinds.length && /\bO\s?\([^)]{1,24}\)/.test(words)) kinds.push("formula");
+      if (item[1]) times.callouts.push(at);
       if (!list) place.push((list = make("ol", { className: "lines" })));
       const line = lineOf(at, "", kinds);
-      $("p", line).append(...inline(item[2]));
+      $("p", line).append(...inline(words));
+      if (item[1]) {
+        const box = make("input", { type: "checkbox", checked: item[1] === "x", "aria-label": "Done" });
+        box.onchange = () => editRows((rows) => (rows[number] = rows[number].replace(/^- \[[ x]\]/, box.checked ? "- [x]" : "- [ ]")));
+        line.classList.add("task");
+        line.append(box);
+      }
       line.dataset.at = at;
       line.dataset.row = number;
       list.append(line);
@@ -1100,7 +1221,7 @@ function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam n
       if (raw.startsWith("- ")) place.push(make("details", { className: "qa" }, make("summary", {}, plain(row.slice(2).replaceAll("**", "")))));
       else body.at(-1).append(make("p", {}, ...inline(row.slice(2))));
     } else if (section && row.startsWith("- ")) {
-      if (!points) place.push((points = make("ul", { className: section === "Quick Revision" ? "points key" : "points" })));
+      if (!points) place.push((points = make("ul", { className: /^(Quick Revision|Summary|Key Points)$/.test(section) ? "points key" : "points" })));
       points.append(make("li", {}, ...inline(row.slice(2))));
     } else {
       const node = make("p", { className: "quiet" }, ...inline(row.replace(/^- /, "").replace(/^_(.*)_$/, "$1").replace(" | ", ", ")));
@@ -1113,27 +1234,17 @@ function renderNote(path, { text, notionLink, exam = text.includes("\n- **Exam n
     b.onclick = () => busyButton(b, async () => work(b));
     return b;
   };
-  const flash = (b, label) => {
-    const before = b.textContent;
-    b.textContent = label;
-    setTimeout(() => (b.textContent = before), 1400);
-  };
   const edit = make("div", { className: "buttons" },
     make("a", { className: "button back", href: "#notes" }, "All notes"),
     studyButton(path, exam),
+    button("Ask a question", askPanel),
     button("Edit", () => openEditor()),
     button("Rewrite", rewritePanel),
+    button("Export", exportPanel),
     button("Rename or move", movePanel),
     deleteButton());
   if (note.undo.length) edit.append(button("Undo", undo));
   const buttons = make("div", { className: "buttons small" },
-    button("Copy Markdown", async (b) => {
-      await navigator.clipboard.writeText(text);
-      flash(b, "Copied");
-    }),
-    button("Print or save as PDF", printNote),
-    button("Open the file", () => ask("openNote", { path })),
-    button("Show in folder", () => ask("revealNote", { path })),
     button("Smaller text", () => resizeText(-1)),
     button("Larger text", () => resizeText(1)));
   if (settings?.notionConnected) {
@@ -1194,6 +1305,22 @@ async function change(patch) {
   }
 }
 
+/** A dropdown from values and their names. */
+const select = (choices, chosen) => {
+  const list = make("select", {}, ...Object.entries(choices).map(([value, name]) => make("option", { value }, name)));
+  if (chosen !== undefined) list.value = chosen;
+  return list;
+};
+
+/** Picks the option of a dropdown. A value from the settings file that has none gets its own. */
+function showChoice(list, value) {
+  // The file stores 32-bit numbers, which would show as 0.0005000000237.
+  const text = typeof value === "number" ? String(Number(value.toPrecision(6))) : value;
+  $(".own", list)?.remove();
+  if (![...list.options].some((o) => o.value === text)) list.append(make("option", { value: text, className: "own" }, `Your own: ${text}`));
+  list.value = text;
+}
+
 function showSettings(next) {
   settings = next;
   const { config } = settings;
@@ -1210,14 +1337,22 @@ function showSettings(next) {
     const value = lookUp(input.dataset.setting);
     if (input.type === "checkbox") input.checked = value;
     else if (input.tagName === "TEXTAREA") input.value = value.join("\n");
-    // The file stores 32-bit numbers, which would show as 0.0005000000237.
-    else input.value = Number((value * (input.dataset.scale ?? 1)).toPrecision(6));
-    if (input.type === "range") $("output", input.parentElement).textContent = `${input.value}%`;
+    else showChoice(input, value);
+  }
+  $$("#kind input").forEach((i) => (i.checked = i.value === config.kind));
+  $("#consent").hidden = config.kind !== "meeting";
+  document.body.dataset.kind = config.kind;
+  for (const item of $$(".legend li")) {
+    const label = MARKS[config.kind][item.dataset.kind];
+    item.hidden = !label;
+    $("span", item).textContent = label ?? "";
   }
   for (const button of $$("[data-hotkey]")) {
     const keys = config.hotkeys[button.dataset.hotkey];
-    button.textContent = keys.replaceAll("+", " + ");
+    const instead = settings.shortcutsReplaced[keys];
+    button.textContent = (instead ?? keys).replaceAll("+", " + ");
     $(".taken", button.parentElement)?.remove();
+    if (instead) button.previousElementSibling.append(make("small", { className: "taken" }, `Another program uses ${keys.replaceAll("+", " + ")}, so this works instead`));
     if (settings.shortcutsTaken.includes(keys)) {
       button.previousElementSibling.append(make("small", { className: "taken" }, "Another program uses these keys, choose others"));
     }
@@ -1232,13 +1367,8 @@ function showSettings(next) {
   $("#route-folder").dataset.on = copying;
   $("#copy-path").textContent = config.folder.path;
   $("#stop-copy").hidden = !copying;
-  $("#route-exam").dataset.on = canStudy();
-  $("#nvidia-form").hidden = settings.nvidiaConnected;
-  $("#nvidia-on").hidden = !settings.nvidiaConnected;
-  $("#local-state").textContent = settings.localModel ? `${settings.localModel} is ready. It works without the internet.`
-    : settings.ollama ? `Works without the internet, and nothing leaves this PC. It needs a one-time download of ${settings.offeredModel}.`
-    : "Install Ollama from ollama.com, then come back here. It works without the internet.";
-  $("#local-get").hidden = Boolean(settings.localModel) || !settings.ollama;
+  showAi();
+  if (live.phase === "idle") showLive(live);
   const notion = settings.notionConnected && Boolean(config.notion.parent);
   $("#route-notion").dataset.on = notion;
   $("#notion-form").hidden = notion;
@@ -1246,14 +1376,28 @@ function showSettings(next) {
 }
 
 for (const input of $$("[data-setting]")) {
-  if (input.type === "range") input.oninput = () => ($("output", input.parentElement).textContent = `${input.value}%`);
   input.onchange = () => {
-    if (!input.reportValidity()) return;
+    const before = lookUp(input.dataset.setting);
     const value = input.type === "checkbox" ? input.checked
       : input.tagName === "TEXTAREA" ? input.value.split("\n").map((l) => l.trim()).filter(Boolean)
-      : Number(input.value) / (input.dataset.scale ?? 1);
+      : typeof before === "number" ? Number(input.value) : input.value;
     change(nest(input.dataset.setting, value));
   };
+}
+// In a call, the user's own voice is only heard by the microphone.
+$$("#kind input").forEach((i) => (i.onchange = () => change({ kind: i.value, listen: i.value === "meeting" ? "both" : "pc" })));
+
+$("#import").onclick = (e) => busyButton(e.target, () => ask("importFiles"));
+$("#import-stop").onclick = (e) => {
+  e.target.disabled = true;
+  ask("stopImport").catch(fail);
+};
+function showImport({ name, percent, left }) {
+  const box = $("#importing");
+  if (box.hidden && name) $("#import-stop").disabled = false;
+  box.hidden = !name;
+  $("#import-name").textContent = `Listening to ${name}${left ? `, ${left} more after it` : ""}`;
+  $("#import-progress").value = percent;
 }
 
 for (const button of $$("[data-hotkey]")) {
@@ -1310,26 +1454,177 @@ pickFor($("#change-folder"), (output_dir) => ({ output_dir }));
 pickFor($("#pick-copy"), (path) => ({ folder: { path } }));
 $("#stop-copy").onclick = () => change({ folder: { path: "" } });
 
-const nvidiaAnswer = $("#nvidia-answer");
-$("#nvidia-form").onsubmit = (e) => {
-  e.preventDefault();
-  busyButton($("button", e.target), async () => {
-    nvidiaAnswer.textContent = "Asking NVIDIA, this can take a minute";
+// ---------- AI ----------
+
+/** What each model did in its test, to label it in the lists. */
+const trials = JSON.parse(localStorage.getItem("trials") ?? "{}");
+const rememberTrial = (service, { model, seconds, grade }) => {
+  trials[`${service} ${model}`] = { seconds, grade };
+  localStorage.setItem("trials", JSON.stringify(trials));
+};
+const shortName = (model) => model.split("/").at(-1);
+const verdict = (grade) => (grade >= 80 ? "very good" : grade >= 50 ? "good" : "weak");
+function modelLabel(service, model) {
+  const t = trials[`${service} ${model}`];
+  return shortName(model) + (t ? `, ${verdict(t.grade)}, ${Math.round(t.seconds)} s` : "");
+}
+
+/** The service list only changes when keys do, so that nothing closes while it is used. */
+let shownServices = "";
+const allModels = {};
+function showAi() {
+  const { config, services } = settings;
+  const ready = services.filter((s) => s.keys.length);
+  const wanted = config.exam_notes.service;
+  const list = $("#ai-service");
+  list.replaceChildren(...select({ "": "Automatic", ...Object.fromEntries(ready.map((s) => [s.id, s.name])), local: "Only this PC, never online" }).children);
+  list.value = ready.some((s) => s.id === wanted) || wanted === "local" ? wanted : "";
+  const online = wanted === "local" ? [] : [...ready].sort((a, b) => (b.id === wanted) - (a.id === wanted)).map((s) => s.name);
+  const chain = [...online, ...(settings.localModel ? ["the model on this PC"] : []), "the built-in notes"];
+  $("#ai-chain").textContent = chain.length > 1 ? `Now: ${chain[0]}. If that fails: ${chain.slice(1).join(", then ")}.`
+    : "Now: the built-in notes, which pick the important lines. Add a key or a model on this PC for much better ones.";
+
+  if (!$("#key-service").options.length) {
+    $("#key-service").replaceChildren(...services.map((s) => make("option", { value: s.id }, `${s.name}, ${s.note}`)));
+    showKeyForm();
+  }
+  const state = JSON.stringify([ready, config.exam_notes.models]);
+  if (state !== shownServices) {
+    shownServices = state;
+    $("#services").replaceChildren(...ready.map(serviceItem));
+  }
+
+  $("#local-state").textContent = settings.localModel ? `${settings.localModel} is ready. It works without the internet, and nothing leaves this PC.`
+    : settings.ollama ? `Works without the internet, and nothing leaves this PC. It needs a one-time download of ${settings.offeredModel}.`
+    : "Works without the internet. First install Ollama, a free program, then come back here.";
+  $("#local-get").hidden = Boolean(settings.localModel) || !settings.ollama;
+  $("#local-page").hidden = settings.ollama;
+}
+
+const refreshSettings = async () => showSettings(await ask("settings"));
+const saveModels = (id, models) => change({ exam_notes: { models: { [id]: models } } });
+
+function serviceItem(service) {
+  const { id, name, keys } = service;
+  const saved = settings.config.exam_notes.models[id] ?? [];
+  const status = make("p", { className: "answer", role: "status" });
+  const model = make("select", { "aria-label": `Model at ${name}` });
+  const fill = () => {
+    const more = (allModels[id] ?? []).filter((m) => !saved.includes(m));
+    model.replaceChildren(
+      ...(saved.length ? [] : [make("option", { value: "" }, "Picked by itself")]),
+      ...saved.map((m) => make("option", { value: m }, modelLabel(id, m))),
+      ...(allModels[id] ? [make("optgroup", { label: "Not tested yet" }, ...more.map((m) => make("option", { value: m }, shortName(m))))]
+        : [make("option", { value: "more" }, "Show all models")]));
+    model.value = saved[0] ?? "";
+  };
+  fill();
+  model.onchange = async () => {
+    const wanted = model.value;
+    model.disabled = true;
     try {
-      await ask("nvidiaConnect", { keys: $("#nvidia-keys").value });
-      $("#nvidia-keys").value = "";
-      nvidiaAnswer.textContent = "Connected.";
-      showSettings(await ask("settings"));
+      if (wanted === "more") {
+        status.textContent = `Asking ${name} for its models`;
+        allModels[id] = await ask("listModels", { service: id });
+        status.textContent = "Open the list again to choose one. It is tested before it is used.";
+        fill();
+      } else if (saved.includes(wanted)) await saveModels(id, [wanted, ...saved.filter((m) => m !== wanted)]);
+      else {
+        status.textContent = `Testing ${shortName(wanted)}, up to a minute`;
+        rememberTrial(id, await ask("tryModel", { service: id, model: wanted }));
+        await saveModels(id, [wanted, ...saved].slice(0, 5));
+      }
     } catch (error) {
-      nvidiaAnswer.textContent = error.message;
+      status.textContent = `${shortName(wanted)}: ${error.message}`;
+      fill();
+    } finally {
+      model.disabled = false;
+    }
+  };
+
+  const rows = keys.map((key, place) => {
+    const remove = make("button", {}, "Remove");
+    remove.onclick = () => busyButton(remove, async () => {
+      await ask("removeKey", { service: id, place, key });
+      if (keys.length === 1 && settings.config.exam_notes.service === id) await change({ exam_notes: { service: "" } });
+      await refreshSettings();
+    });
+    return make("li", {}, make("span", {}, place ? `Backup key ${key}` : `Key ${key}`), make("small", { className: "key-state" }), remove);
+  });
+  const test = make("button", {}, keys.length > 1 ? "Test the keys" : "Test the key");
+  test.onclick = () => busyButton(test, async () => {
+    rows.forEach((r) => ($("small", r).textContent = "Testing"));
+    const results = await ask("testKeys", { service: id }).catch((e) => keys.map(() => e.message));
+    rows.forEach((r, i) => {
+      $("small", r).textContent = results[i] ?? "Works";
+      $("small", r).classList.toggle("taken", Boolean(results[i]));
+    });
+  });
+  const more = make("button", {}, "Add a backup key");
+  more.onclick = () => {
+    $("#key-service").value = id;
+    showKeyForm();
+    $("#key-text").focus();
+  };
+  return make("div", { className: "service" }, make("h2", {}, name),
+    make("label", { className: "row" }, make("span", {}, "Model", make("small", {}, saved.length > 1 ? `${saved.length - 1} more as backup` : "")), model),
+    status, make("ul", { className: "key-list" }, ...rows), make("div", { className: "buttons" }, more, test));
+}
+
+$("#ai-service").onchange = (e) => change({ exam_notes: { service: e.target.value } });
+
+function showKeyForm() {
+  const id = $("#key-service").value;
+  $("#key-url-row").hidden = $("#key-model-row").hidden = id !== "custom";
+  $("#key-url").required = id === "custom";
+  $("#key-page").hidden = !settings.services.find((s) => s.id === id).hasPage;
+}
+$("#key-service").onchange = showKeyForm;
+$("#key-page").onclick = (e) => busyButton(e.target, () => ask("openKeysPage", { service: $("#key-service").value }));
+$("#local-page").onclick = (e) => busyButton(e.target, () => ask("openOllamaPage"));
+
+/** One tested model. The list fills while the others are still at work. */
+function showTrial({ service, model, seconds, grade }) {
+  if (grade !== null) rememberTrial(service, { model, seconds, grade });
+  const text = grade === null ? "does not work" : `${verdict(grade)}, ${seconds.toFixed(0)} s`;
+  $("#trials").append(make("li", { data: { ok: grade !== null } }, make("span", {}, shortName(model)), make("small", {}, text)));
+}
+
+const keyAnswer = $("#key-answer");
+$("#key-form").onsubmit = (e) => {
+  e.preventDefault();
+  busyButton($("button.primary", e.target), async () => {
+    const custom = $("#key-service").value === "custom";
+    const url = custom ? $("#key-url").value : "";
+    $("#trials").replaceChildren();
+    keyAnswer.className = "answer studying";
+    keyAnswer.textContent = "Testing the key and its models, up to a minute";
+    try {
+      const results = await ask("addKeys", { keys: $("#key-text").value, service: $("#key-service").value, url, model: custom ? $("#key-model").value : "" });
+      const models = {};
+      const lines = [];
+      for (const { id, name, added, bad, models: found } of results) {
+        const names = found.map((t) => t.model);
+        // A model the user chose before stays in front.
+        const before = settings.config.exam_notes.models[id] ?? [];
+        if (added) {
+          models[id] = [...new Set([...before.slice(0, 1), ...names, ...before])].slice(0, 5);
+          lines.push(`${name}: ${added === 1 ? "the key works" : `${added} keys work`}. Best model: ${shortName(names[0])}.`);
+        }
+        for (const { key, reason } of bad) lines.push(`${name}: the key ${key} was not added. ${reason}.`);
+      }
+      if (Object.keys(models).length) {
+        await change({ exam_notes: { models, ...(url && { custom_url: url }) } });
+        $("#key-text").value = "";
+      }
+      keyAnswer.textContent = lines.join("\n");
+    } catch (error) {
+      keyAnswer.textContent = error.message;
+    } finally {
+      keyAnswer.className = "answer";
     }
   });
 };
-$("#nvidia-off").onclick = (e) => busyButton(e.target, async () => {
-  await ask("nvidiaDisconnect");
-  nvidiaAnswer.textContent = "Disconnected, and the keys are removed from this PC.";
-  showSettings(await ask("settings"));
-});
 
 function showDownload(percent) {
   $("#local-progress").hidden = false;
@@ -1406,7 +1701,7 @@ setInterval(() => !$("#log").hidden && !document.hidden && showLog(false), 1500)
 
 // ---------- Views ----------
 
-const VIEWS = ["record", "notes", "connect", "settings", "log"];
+const VIEWS = ["record", "notes", "ai", "connect", "settings", "log"];
 let view = null;
 
 function route() {

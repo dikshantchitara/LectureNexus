@@ -9,6 +9,9 @@ use toml::Table;
 /// The language setting that switches between "en" and "hinglish" by itself.
 pub const AUTO: &str = "auto";
 
+/// The setting that keeps notes on this PC.
+pub const LOCAL: &str = "local";
+
 /// Every default lives in this file. The user's own file holds only what they changed.
 const DEFAULTS: &str = include_str!("config.default.toml");
 
@@ -16,6 +19,8 @@ const DEFAULTS: &str = include_str!("config.default.toml");
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub language: String,
+    pub kind: Style,
+    pub listen: Listen,
     pub output_dir: PathBuf,
     pub summary_ratio: f32,
     pub follow_video: bool,
@@ -49,8 +54,32 @@ pub struct Notion {
 #[serde(deny_unknown_fields)]
 pub struct ExamNotes {
     pub auto_write: bool,
-    pub nvidia_model: String,
+    pub service: String,
     pub local_model: String,
+    pub language: String,
+    pub length: String,
+    pub double_check: bool,
+    pub custom_url: String,
+    /// By the id of the service.
+    pub models: BTreeMap<String, Vec<String>>,
+}
+
+/// What a recording is, which decides what its notes look like.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    #[default]
+    Exam,
+    Meeting,
+    Summary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Listen {
+    Pc,
+    Both,
+    Mic,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -64,6 +93,8 @@ pub struct Hotkeys {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CuePatterns {
+    pub action: Vec<String>,
+    pub decision: Vec<String>,
     pub alert: Vec<String>,
     pub definition: Vec<String>,
     pub complexity: Vec<String>,
@@ -87,6 +118,11 @@ impl Config {
             cfg.models.contains_key(&cfg.language) || cfg.language == AUTO,
             "There is no model for the language \"{}\"",
             cfg.language
+        );
+        let service = cfg.exam_notes.service.as_str();
+        ensure!(
+            service.is_empty() || service == LOCAL || crate::connect::service::find(service).is_ok(),
+            "There is no service named \"{service}\""
         );
         ensure!(!cfg.models.contains_key(AUTO), "\"auto\" cannot name a model");
         crate::nlp::cue_detector::CueDetector::new(&cfg.cues)?;
@@ -172,6 +208,8 @@ fn unpack_model(_: &Path) -> Option<PathBuf> {
 pub struct Settings {
     path: PathBuf,
     state: Mutex<(Table, Arc<Config>)>,
+    /// What was wrong with the file when it was loaded.
+    pub problem: Option<String>,
 }
 
 impl Settings {
@@ -187,9 +225,35 @@ impl Settings {
             Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
         };
         let invalid = || format!("Invalid settings in {}", path.display());
-        let user: Table = text.parse().with_context(invalid)?;
-        let config = Config::from_overrides(&user).with_context(invalid)?;
-        Ok(Self { path, state: Mutex::new((user, Arc::new(config))) })
+        let parsed = text.parse::<Table>();
+        let mut user = parsed.clone().unwrap_or_default();
+        let read = parsed.map_err(anyhow::Error::from).and_then(|t| Config::from_overrides(&t));
+        let (config, problem) = match read.with_context(invalid) {
+            Ok(config) => (config, None),
+            // A damaged file must not keep the app from starting. It is kept, for repairs.
+            Err(e) => {
+                let copy = path.with_extension("damaged.toml");
+                std::fs::copy(&path, &copy).context("Cannot keep the damaged settings")?;
+                user = Self::readable(user);
+                (Config::from_overrides(&user)?, Some(format!("{e:#}")))
+            }
+        };
+        Ok(Self { path, state: Mutex::new((user, Arc::new(config))), problem })
+    }
+
+    /// The entries that can be used, so that one bad entry does not change where notes are saved.
+    fn readable(user: Table) -> Table {
+        user.into_iter().fold(Table::new(), |kept, (name, value)| {
+            let mut more = kept.clone();
+            more.insert(name, value);
+            if Config::from_overrides(&more).is_ok() { more } else { kept }
+        })
+    }
+
+    /// Settings that stay as they are, for work that must not change halfway.
+    pub fn fixed(config: Config) -> Self {
+        let state = Mutex::new((Table::new(), Arc::new(config)));
+        Self { path: PathBuf::new(), state, problem: None }
     }
 
     pub fn get(&self) -> Arc<Config> {
@@ -245,6 +309,9 @@ mod tests {
         assert!(Config::parse("sumary_ratio = 0.5").is_err());
         assert!(Config::parse("summary_ratio = 27").is_err());
         assert!(Config::parse("language = 'klingon'").is_err());
+        assert!(Config::parse("kind = 'party'").is_err());
+        assert!(Config::parse("[exam_notes]\nservice = 'nobody'").is_err());
+        assert!(Config::parse("[exam_notes]\nservice = 'local'").is_ok());
         assert!(Config::parse("[cues]\nalert = ['(']").is_err());
     }
 
@@ -260,6 +327,12 @@ mod tests {
         let cfg = Settings::load(Some(&path)).unwrap().get();
         assert_eq!((cfg.language.as_str(), cfg.hotkeys.export.as_str()), ("hinglish", "Ctrl+Alt+E"));
         assert_eq!(cfg.hotkeys.start, "Ctrl+Alt+R");
+
+        std::fs::write(&path, "language = 'hinglish'\nold_name = 1").unwrap();
+        let settings = Settings::load(Some(&path)).unwrap();
+        assert!(settings.problem.as_ref().unwrap().contains("old_name"));
+        assert_eq!(settings.get().language, "hinglish");
+        assert!(std::fs::read_to_string(dir.join("config.damaged.toml")).unwrap().contains("old_name"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

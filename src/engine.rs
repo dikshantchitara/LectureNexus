@@ -1,7 +1,7 @@
 //! Consumer thread: transcribes chunks with Whisper and writes the notes.
 
 use crate::audio::chunker::{AudioChunk, RATE};
-use crate::config::{AUTO, Config, Settings};
+use crate::config::{AUTO, Config, Settings, Style};
 use crate::events::{Emit, Event, Line};
 use crate::library;
 use crate::media::{Video, VideoTime};
@@ -18,7 +18,7 @@ use whisper_rs::{
 };
 
 pub enum Msg {
-    Begin(DateTime<Local>),
+    Begin(DateTime<Local>, Style),
     /// The audio that follows belongs to this video. `at` is the recording time in seconds.
     Video { video: Video, at: f64 },
     Audio { chunk: AudioChunk, video_time: Option<VideoTime> },
@@ -62,6 +62,7 @@ pub struct Engine<'a> {
     /// When recording began. A document is only created once there is something to put in it.
     started: DateTime<Local>,
     video: Option<Video>,
+    style: Style,
     /// Recording time at which the current document began.
     began_at: f64,
     session: Option<Session>,
@@ -84,6 +85,7 @@ impl<'a> Engine<'a> {
             models: Vec::new(),
             started: Local::now(),
             video: None,
+            style: Style::Exam,
             began_at: 0.0,
             session: None,
             skipped: 0.0,
@@ -112,8 +114,9 @@ impl<'a> Engine<'a> {
                 (self.emit)(Event::Busy { busy });
             }
             match msg {
-                Msg::Begin(started) => {
+                Msg::Begin(started, style) => {
                     self.close();
+                    self.style = style;
                     (self.started, self.video, self.began_at) = (started, None, 0.0);
                 }
                 Msg::Video { video, at } => {
@@ -192,8 +195,13 @@ impl<'a> Engine<'a> {
         let session = match &mut self.session {
             Some(s) => s,
             None => {
-                let opened =
-                    Session::open(&cfg.output_dir, self.video.clone(), self.started, self.began_at);
+                let opened = Session::open(
+                    &cfg.output_dir,
+                    self.video.clone(),
+                    self.style,
+                    self.started,
+                    self.began_at,
+                );
                 match opened {
                     Ok(s) => {
                         self.saved = Instant::now();
@@ -205,7 +213,9 @@ impl<'a> Engine<'a> {
         };
         session.skipped += std::mem::take(&mut self.skipped);
         self.unsaved = true;
-        match session.append(segments, chunk.overlaps_previous, video_time.is_some()) {
+        let (start, rate) = video_time.map_or((chunk.start, 1.0), |v| (v.start, v.rate));
+        let speaker = |s: &Segment| chunk.speaker((s.start - start) / rate, (s.end - start) / rate);
+        match session.append(segments, chunk.overlaps_previous, video_time.is_some(), speaker) {
             Ok(added) => match NoteEngine::new(&cfg) {
                 Ok(notes) => {
                     let line = |(s, cues): (crate::nlp::text::Sentence, _)| Line {
@@ -309,6 +319,7 @@ impl<'a> Engine<'a> {
         };
         let header = exporter::Header {
             video: s.video.as_ref(),
+            style: s.style,
             started: s.started,
             duration: s.end(),
             model: &self.models.iter().map(Model::name).collect::<Vec<_>>().join(", "),

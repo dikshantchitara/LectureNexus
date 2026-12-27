@@ -32,6 +32,8 @@ pub struct Notes {
     pub callouts: Vec<Sentence>,
     pub topics: Vec<Topic>,
     pub definitions: Vec<Sentence>,
+    pub decisions: Vec<Sentence>,
+    pub actions: Vec<Sentence>,
     /// Cleaned segments.
     pub transcript: Vec<Segment>,
 }
@@ -108,6 +110,8 @@ impl NoteEngine {
             terms: terms.into_iter().map(|t| t.text).collect(),
             callouts: select(&|i| cues[i].is_callout() && long_enough(i)),
             definitions: select(&|i| (cues[i].definition || cues[i].formula) && long_enough(i)),
+            decisions: select(&|i| cues[i].decision && long_enough(i)),
+            actions: select(&|i| cues[i].action && long_enough(i)),
             topics,
             transcript,
         }

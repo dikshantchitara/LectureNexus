@@ -6,6 +6,7 @@ mod config;
 mod connect;
 mod engine;
 mod events;
+mod import;
 mod library;
 mod media;
 mod nlp;
@@ -13,21 +14,20 @@ mod session;
 mod study;
 mod window;
 
-use anyhow::{Context, Result, anyhow};
-use audio::FrontEnd;
+use anyhow::{Context, Result, anyhow, bail};
 use audio::capture::{self, Cmd};
 use clap::{Parser, Subcommand};
 use config::Settings;
 use crossbeam_channel::{Sender, bounded};
 use engine::{Engine, Msg};
 use events::{Emit, Event};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 
-/// Offline lecture notes. Without a command, opens the app.
+/// Notes from lectures and meetings. Without a command, opens the app.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -45,11 +45,12 @@ enum Command {
         #[arg(long)]
         seconds: u64,
     },
-    /// Turn a WAV file into notes.
-    Wav { file: PathBuf },
+    /// Turn an audio or video file into notes.
+    #[command(alias = "wav")]
+    File { file: PathBuf },
     /// Rebuild notes from a saved transcript, for example after a crash.
     Notes { transcript: PathBuf },
-    /// Have a language model write exam notes for a note in the notes folder.
+    /// Have a language model write better notes for a note in the notes folder.
     Exam { note: PathBuf },
 }
 
@@ -73,6 +74,10 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     start_logging()?;
     let settings = Settings::load(cli.config.as_deref())?;
+    // The window shows the problem and goes on. A command must not write to an unexpected folder.
+    if let (Some(problem), Some(_)) = (&settings.problem, &cli.command) {
+        bail!("{problem}");
+    }
     match cli.command {
         None => app::run(&settings, cli.config.as_deref()),
         Some(Command::Record { seconds }) => print_saved(transcribe(&settings, |tx, emit| {
@@ -85,14 +90,15 @@ fn run(cli: Cli) -> Result<()> {
                 producer.join().map_err(|_| anyhow!("Recording crashed, see the log"))?
             })
         })?),
-        Some(Command::Wav { file }) => {
-            let silence_rms = settings.get().silence_rms;
-            print_saved(transcribe(&settings, |tx, _| feed_wav(&file, tx, silence_rms))?)
+        Some(Command::File { file }) => {
+            print_saved(transcribe(&settings, |tx, _| import::feed(&file, &settings.get(), &tx, &|_| {}))?)
         }
         Some(Command::Exam { note }) => {
             let cfg = settings.get();
             let writer = connect::writer::Writer::connect(&cfg.exam_notes)?;
-            print_saved(Some(library::write_exam_notes(&cfg, &writer, &note)?))
+            let note = std::path::absolute(note)?;
+            let written = library::write_with_model(&cfg, &writer, &note, None, &|_, _| {});
+            print_saved(Some(written?))
         }
         Some(Command::Notes { transcript }) => {
             let saved = session::read_transcript(&transcript)?;
@@ -120,30 +126,6 @@ where
         let saved = consumer.join().map_err(|_| anyhow!("Transcription crashed, see the log"))?;
         fed.map(|()| saved)
     })
-}
-
-fn feed_wav(file: &Path, tx: Sender<Msg>, silence_rms: f32) -> Result<()> {
-    let mut wav = hound::WavReader::open(file)
-        .with_context(|| format!("Cannot read {}", file.display()))?;
-    let spec = wav.spec();
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => wav.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            wav.samples::<i32>().map(|s| s.map(|s| s as f32 * scale)).collect::<Result<_, _>>()?
-        }
-    };
-    let mut front =
-        FrontEnd::new(silence_rms, spec.sample_rate as usize, spec.channels as usize)?;
-    let mut chunks = Vec::new();
-    front.push(samples.into_iter(), &mut chunks)?;
-    front.flush(&mut chunks);
-    tx.send(Msg::Begin(chrono::Local::now()))?;
-    for chunk in chunks {
-        tx.send(Msg::Audio { chunk, video_time: None })?;
-    }
-    tx.send(Msg::Quit)?;
-    Ok(())
 }
 
 fn print_saved(path: Option<PathBuf>) -> Result<()> {

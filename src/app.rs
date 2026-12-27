@@ -1,14 +1,14 @@
 //! The running app: tray icon, global shortcuts, window, and the worker threads behind them.
 
 use crate::audio::capture::{self, Cmd};
-use crate::config::{self, Config, Hotkeys, Settings};
+use crate::config::{self, Config, Hotkeys, Settings, Style};
 use crate::connect::notion::Notion;
-use crate::connect::nvidia::{self, Nvidia};
-use crate::connect::ollama;
+use crate::connect::{keys, ollama, service};
 use crate::connect::writer::{self, Writer};
 use crate::connect::{self, credentials};
 use crate::engine::Engine;
 use crate::events::{Emit, Event, Line};
+use crate::import;
 use crate::library;
 use crate::media::Video;
 use crate::window::AppWindow;
@@ -18,7 +18,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -127,6 +127,10 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
     })?;
 
     let emit = |event| forward(Signal::Worker(event));
+    if let Some(problem) = &settings.problem {
+        tracing::error!("{problem}");
+        emit(Event::Problem { text: "Some settings could not be read, so check them. See the log".into() });
+    }
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = bounded(capture::CHANNEL_CAPACITY);
         let (cmds, cmd_rx) = bounded(16);
@@ -149,8 +153,9 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
                 let note = match auto_study(&settings.get(), &note, &emit) {
                     Ok(note) => note,
                     Err(e) => {
-                        tracing::error!("Cannot write exam notes: {e:#}");
-                        emit(Event::Problem { text: format!("Cannot write exam notes: {e:#}") });
+                        tracing::error!("No language model can help: {e:#}");
+                        let text = format!("The plain notes are saved, but the AI ones failed: {e:#}");
+                        emit(Event::Problem { text });
                         note
                     }
                 };
@@ -168,9 +173,9 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
                 Next::Exit => ControlFlow::Exit,
             };
         });
-        // Exam notes take minutes, and nobody would see why the app cannot be started again
-        // meanwhile. The plain notes are saved, and exam notes can be written from them later.
-        if WRITING.try_lock().is_err() {
+        // These take minutes, and nobody would see why the app cannot be started again meanwhile.
+        // The plain notes are saved, and the better ones can be written from them later.
+        if WRITING.try_lock().is_err() || import::is_running() {
             std::process::exit(0);
         }
         // Dropping `app` closes the command channels, which ends the threads.
@@ -454,10 +459,12 @@ impl<'a> App<'a> {
                 self.send(&json!({ "type": "begin" }));
                 return self.refresh();
             }
-            Event::Downloading { .. } => {}
-            Event::Studying { path, on } => {
+            Event::Downloading { .. } | Event::Tested { .. } | Event::Importing { .. } => {}
+            Event::Studying { path, on, percent } => {
                 let path = relative(&self.settings.get().output_dir, path);
-                return self.send(&json!({ "type": "studying", "path": path, "on": on }));
+                return self.send(
+                    &json!({ "type": "studying", "path": path, "on": on, "percent": percent }),
+                );
             }
             Event::Lines { lines } => self.lines.extend(lines.iter().cloned()),
             Event::Saved { path, finished } => {
@@ -569,10 +576,12 @@ impl<'a> App<'a> {
         Ok(json!({
             "config": *cfg,
             "shortcutsTaken": self.shortcuts.taken,
+            "shortcutsReplaced": self.shortcuts.replaced,
             "ollama": ollama::program().is_some(),
             "localModel": ollama::installed(&cfg.exam_notes.local_model),
             "offeredModel": ollama::MODEL,
-            "nvidiaConnected": nvidia::is_connected(),
+            "services": keys::describe(),
+            "canWrite": writer::is_available(&cfg.exam_notes),
             "notionConnected": credentials::read(credentials::NOTION)?.is_some(),
             "logFile": self.data_dir.join(crate::LOG),
             "version": env!("CARGO_PKG_VERSION"),
@@ -666,21 +675,44 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
             rfd::FileDialog::new().add_filter("Whisper model", &["bin"]).pick_file()
         ),
         "log" => json!(read_end(&data_dir.join(crate::LOG), 200_000)?),
-        "nvidiaConnect" => {
-            let keys = nvidia::find_keys(text("keys"));
-            Nvidia::check(keys.clone())?;
-            credentials::write(credentials::NVIDIA, &keys.join(","))?;
+        "addKeys" => {
+            keys::add(text("keys"), text("service"), text("url"), text("model"), &cfg.exam_notes, emit)?
+        }
+        "testKeys" => keys::test(text("service"), &cfg.exam_notes)?,
+        "removeKey" => {
+            let place = args["place"].as_u64().map(|n| n as usize);
+            keys::remove(text("service"), place, text("key"))?;
             Value::Null
         }
-        "nvidiaDisconnect" => {
-            credentials::delete(credentials::NVIDIA)?;
+        "listModels" => keys::models(text("service"), &cfg.exam_notes)?,
+        "tryModel" => keys::try_model(text("service"), text("model"), &cfg.exam_notes, emit)?,
+        "openOllamaPage" => {
+            Command::new("explorer").arg("https://ollama.com/download/windows").spawn()?;
+            Value::Null
+        }
+        "openKeysPage" => {
+            let page = service::find(text("service"))?.keys_page;
+            Command::new("explorer").arg(page).spawn()?;
+            Value::Null
+        }
+        "askNote" => {
+            let writer = Writer::connect(&cfg.exam_notes)?;
+            library::ask(cfg, &writer, &note()?, text("question"))?
+        }
+        "exportNote" => export_note(cfg, &note()?, text("form"))?,
+        "importFiles" => import_files(cfg, emit)?,
+        "stopImport" => {
+            import::stop();
             Value::Null
         }
         "downloadModel" => {
             ollama::download(|percent| emit(Event::Downloading { percent }))?;
             Value::Null
         }
-        "studyNote" => json!(relative(&cfg.output_dir, &write_exam_notes(cfg, &note()?, emit)?)),
+        "studyNote" => {
+            let style: Option<Style> = serde_json::from_value(args["style"].clone()).unwrap_or(None);
+            json!(relative(&cfg.output_dir, &write_with_model(cfg, &note()?, style, emit)?))
+        }
         "notionConnect" => {
             // An empty token means: keep the one that is already stored.
             let token = match text("token").trim() {
@@ -705,27 +737,66 @@ static WRITING: Mutex<()> = Mutex::new(());
 /// The user wants to quit.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-fn write_exam_notes(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
+fn write_with_model(
+    cfg: &Config,
+    note: &Path,
+    style: Option<Style>,
+    emit: &Emit,
+) -> Result<PathBuf> {
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    emit(Event::Studying { path: note.to_owned(), on: true });
+    let tell = |on, percent| emit(Event::Studying { path: note.to_owned(), on, percent });
+    tell(true, 0);
     let started = Instant::now();
+    let progress = |done: usize, parts: usize| tell(true, done * 100 / parts.max(1));
     let written = Writer::connect(&cfg.exam_notes)
-        .and_then(|writer| library::write_exam_notes(cfg, &writer, note));
+        .and_then(|writer| library::write_with_model(cfg, &writer, note, style, &progress));
     if let Ok(path) = &written {
-        tracing::info!("Wrote exam notes in {:.0?}: {}", started.elapsed(), path.display());
+        tracing::info!("Wrote AI notes in {:.0?}: {}", started.elapsed(), path.display());
         emit(Event::Saved { path: path.clone(), finished: false });
     }
-    emit(Event::Studying { path: note.to_owned(), on: false });
+    tell(false, 100);
     written
 }
 
-/// Turns a finished note into exam notes if that is set up. Returns the note to go on with.
+/// Lets the user pick recordings and turns them into notes, which then go the usual way. Returns
+/// how many were picked.
+fn import_files(cfg: &Config, emit: &Emit) -> Result<Value> {
+    let files = rfd::FileDialog::new()
+        .add_filter("Audio and video", crate::audio::file::EXTENSIONS)
+        .set_title("Choose recordings to turn into notes")
+        .pick_files()
+        .unwrap_or_default();
+    import::run(cfg, &files, emit)?;
+    Ok(json!(files.len()))
+}
+
+/// Saves a copy of a note in another form, where the user wants it. Returns the place, if any.
+fn export_note(cfg: &Config, note: &Path, form: &str) -> Result<Value> {
+    let content = library::export(&cfg.output_dir, note, form)?;
+    let (kind, ending) = match form {
+        "cards" => ("Flashcards", "csv"),
+        "srt" => ("Subtitles", "srt"),
+        _ => ("Markdown", "md"),
+    };
+    let name = note.file_stem().unwrap_or_default().to_string_lossy();
+    let place = rfd::FileDialog::new()
+        .add_filter(kind, &[ending])
+        .set_file_name(format!("{name}.{ending}"))
+        .save_file();
+    if let Some(place) = &place {
+        std::fs::write(place, content)
+            .with_context(|| format!("Cannot write {}", place.display()))?;
+    }
+    Ok(json!(place))
+}
+
+/// Has a finished note written by a language model if that is set up. Returns the note to go on with.
 fn auto_study(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
     let wanted = cfg.exam_notes.auto_write && !QUITTING.load(Ordering::Relaxed);
     if !wanted || !writer::is_available(&cfg.exam_notes) {
         return Ok(note.to_owned());
     }
-    write_exam_notes(cfg, note, emit)
+    write_with_model(cfg, note, None, emit)
 }
 
 fn auto_send(cfg: &Config, note: &Path) -> Result<()> {
@@ -771,6 +842,8 @@ struct Shortcuts {
     active: Vec<(HotKey, &'static str)>,
     /// Shortcuts that another program holds.
     taken: Vec<String>,
+    /// For those that are taken, what works in their place.
+    replaced: BTreeMap<String, String>,
 }
 
 impl Shortcuts {
@@ -779,6 +852,7 @@ impl Shortcuts {
             manager: GlobalHotKeyManager::new()?,
             active: Vec::new(),
             taken: Vec::new(),
+            replaced: BTreeMap::new(),
         };
         shortcuts.register(Some(keys))?;
         Ok(shortcuts)
@@ -791,13 +865,31 @@ impl Shortcuts {
         }
         let Some(keys) = keys else { return Ok(()) };
         self.taken.clear();
+        self.replaced.clear();
         for (text, action) in
             [(&keys.start, "start"), (&keys.pause, "pause"), (&keys.export, "export")]
         {
-            match parse_hotkey(text).and_then(|key| Ok(self.manager.register(key).map(|()| key)?)) {
-                Ok(key) => self.active.push((key, action)),
-                Err(e) => {
-                    tracing::warn!("Shortcut {text} is not available: {e:#}");
+            let register =
+                |text: &str| -> Result<HotKey> {
+                    let key = parse_hotkey(text)?;
+                    self.manager.register(key)?;
+                    Ok(key)
+                };
+            if let Ok(key) = register(text) {
+                self.active.push((key, action));
+                continue;
+            }
+            // Two programs cannot share a shortcut, and most people would not know what to do.
+            let letter = text.rsplit('+').next().unwrap_or_default();
+            let others = ["Ctrl+Alt+Shift+", "Ctrl+Shift+Super+"].map(|m| format!("{m}{letter}"));
+            match others.into_iter().find_map(|other| Some((register(&other).ok()?, other))) {
+                Some((key, other)) => {
+                    tracing::info!("Another program uses {text}, so {other} does the same");
+                    self.active.push((key, action));
+                    self.replaced.insert(text.clone(), other);
+                }
+                None => {
+                    tracing::warn!("Another program uses {text}, choose others under Settings");
                     self.taken.push(text.clone());
                 }
             }

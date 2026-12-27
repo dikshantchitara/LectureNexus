@@ -9,6 +9,8 @@ pub struct Cues {
     pub definition: bool,
     pub complexity: bool,
     pub formula: bool,
+    pub action: bool,
+    pub decision: bool,
 }
 
 impl Cues {
@@ -22,6 +24,8 @@ impl Cues {
             + 0.5 * f32::from(self.definition)
             + 0.5 * f32::from(self.complexity)
             + 0.3 * f32::from(self.formula)
+            + 0.3 * f32::from(self.action)
+            + 0.5 * f32::from(self.decision)
     }
 }
 
@@ -30,6 +34,8 @@ pub struct CueDetector {
     definition: RegexSet,
     complexity: RegexSet,
     formula: RegexSet,
+    action: RegexSet,
+    decision: RegexSet,
 }
 
 impl CueDetector {
@@ -45,6 +51,8 @@ impl CueDetector {
             definition: compile("definition", &patterns.definition)?,
             complexity: compile("complexity", &patterns.complexity)?,
             formula: compile("formula", &patterns.formula)?,
+            action: compile("action", &patterns.action)?,
+            decision: compile("decision", &patterns.decision)?,
         })
     }
 
@@ -54,6 +62,8 @@ impl CueDetector {
             definition: self.definition.is_match(sentence),
             complexity: self.complexity.is_match(sentence),
             formula: self.formula.is_match(sentence),
+            action: self.action.is_match(sentence),
+            decision: self.decision.is_match(sentence),
         }
     }
 }
@@ -81,6 +91,24 @@ mod tests {
         assert_eq!(groups("Recursion ka matlab hai khud ko call karna."), [false, true, false, false]);
         assert_eq!(groups("Iska sabse bada faayda speed hai."), [false, false, true, false]);
         assert_eq!(groups("Let us move on to the next slide."), [false; 4]);
+    }
+
+    #[test]
+    fn tasks_and_decisions_are_found_in_meetings() {
+        let d = CueDetector::new(&Config::parse("").unwrap().cues).unwrap();
+        for task in [
+            "Priya, can you send the budget?",
+            "I'll check it with the bank.",
+            "We need to finish the design by Friday.",
+            "Aap report bhej dena.",
+            "Ye kal tak karna hai.",
+        ] {
+            assert!(d.detect(task).action, "{task}");
+        }
+        assert!(d.detect("Okay, we have decided to launch in June.").decision);
+        assert!(d.detect("Let's go with the blue one.").decision);
+        let nothing = d.detect("The weather was nice on the trip.");
+        assert!(!nothing.action && !nothing.decision);
     }
 
     #[test]

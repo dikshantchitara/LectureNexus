@@ -1,11 +1,12 @@
-//! Producer thread: records what the default output device plays (WASAPI loopback).
+//! Producer thread: records what the default output device plays (WASAPI loopback), the default
+//! microphone, or both.
 //!
 //! User commands go through this thread so that audio recorded before a command always reaches
 //! the transcriber before the command does.
 
-use super::FrontEnd;
 use super::chunker::AudioChunk;
-use crate::config::Settings;
+use super::{FrontEnd, Input};
+use crate::config::{Config, Listen, Settings, Style};
 use crate::engine::Msg;
 use crate::events::{Emit, Event};
 use crate::media::{Video, VideoTime, Watcher};
@@ -15,8 +16,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use wasapi::{
-    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
-    WaveFormat,
+    AudioCaptureClient, AudioClient, AudioClientProperties, DeviceEnumerator, Direction, Handle,
+    SampleType, StreamCategory, StreamMode, WaveFormat,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
@@ -29,6 +30,10 @@ const RESERVED_SLOTS: usize = 10;
 /// How much audio Windows holds for us if this thread is late.
 const DEVICE_BUFFER_HNS: i64 = 10_000_000;
 const WAIT_MS: u32 = 200;
+/// Shorter with two devices, because only one of them is waited for.
+const WAIT_BOTH_MS: u32 = 50;
+/// How often a missing device is tried again.
+const RETRY: Duration = Duration::from_secs(1);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
 /// How often the player is checked while recording.
@@ -55,14 +60,10 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
     // SAFETY: plain Win32 call on the pseudo-handle of the current thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
 
-    // The device replaces this format when its stream opens.
-    let new_front = || FrontEnd::new(settings.get().silence_rms, 48_000, 2);
-    let mut front = new_front()?;
+    let (mut sources, mut front) = open_sources(&settings.get())?;
     let mut media = VideoClock::new()?;
-    let mut stream: Option<Stream> = None;
     let mut chunks = Vec::new();
     let mut in_session = false;
-    let mut device_lost = false;
     // For automatic recording: the video the user finished by hand, which must not start again,
     // and since when nothing has been playing.
     let mut declined: Option<Video> = None;
@@ -97,22 +98,24 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
         };
         match cmd {
             Some(Cmd::Start) if recording.is_none() => {
-                if !in_session {
-                    front = new_front()?;
-                    media.reset();
-                    tx.send(Msg::Begin(Local::now()))?;
-                    in_session = true;
-                }
                 let cfg = settings.get();
-                media.follow_video = cfg.follow_video;
-                let look = cfg.follow_video || cfg.auto_record;
+                if !in_session {
+                    (sources, front) = open_sources(&cfg)?;
+                    media.reset();
+                    tx.send(Msg::Begin(Local::now(), cfg.kind))?;
+                    in_session = true;
+                    // A video on the side does not split a meeting.
+                    media.follow_video =
+                        cfg.follow_video && cfg.kind != Style::Meeting && cfg.listen != Listen::Mic;
+                }
+                let look = media.follow_video || cfg.auto_record;
                 media.watcher.look_every(if look { LOOK } else { Duration::ZERO });
                 quiet_since = None;
                 recording = Some((Instant::now(), front.position()));
             }
             Some(Cmd::Pause) if recording.is_some() => {
                 recording = None;
-                stream = None;
+                sources.iter_mut().for_each(Source::close);
                 front.flush(&mut chunks);
                 media.watcher.look_every(Duration::ZERO);
             }
@@ -123,7 +126,7 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
             }
             Some(Cmd::Finish) => {
                 recording = None;
-                stream = None;
+                sources.iter_mut().for_each(Source::close);
                 in_session = false;
                 front.flush(&mut chunks);
                 declined = media.watcher.now().map(|p| p.video);
@@ -155,28 +158,15 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
                     emit(Event::PlaybackEnded);
                 }
             }
-            match record(&mut stream, &mut front, &mut chunks) {
-                Ok(()) if device_lost => {
-                    device_lost = false;
-                    emit(Event::Recovered);
+            let wait = if sources.len() > 1 { WAIT_BOTH_MS } else { WAIT_MS };
+            for (n, source) in sources.iter_mut().enumerate() {
+                source.record(n, if n == 0 { wait } else { 0 }, &mut front, &mut chunks, emit);
+                // Loopback delivers nothing while no app plays sound, so the session clock comes
+                // from wall time. Small lags are just packets still on their way.
+                let behind = base + since.elapsed().as_secs_f64() - front.position_of(n);
+                if source.is_idle() && behind > 0.3 {
+                    front.push_silence(n, behind, &mut chunks);
                 }
-                Ok(()) => {}
-                Err(e) => {
-                    if !device_lost {
-                        tracing::warn!("Audio device lost, retrying: {e:#}");
-                        emit(Event::Problem { text: "No audio output device found".into() });
-                    }
-                    device_lost = true;
-                    stream = None;
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            }
-            // Loopback delivers nothing while no app plays sound, so the session clock comes
-            // from wall time. Small lags are just packets still on their way.
-            let behind = base + since.elapsed().as_secs_f64() - front.position();
-            let idle = stream.as_ref().is_none_or(|s| s.idle);
-            if idle && behind > 0.3 {
-                front.push_silence(behind, &mut chunks);
             }
             let values = front.take_meter();
             if !values.is_empty() {
@@ -241,25 +231,88 @@ impl VideoClock {
     }
 }
 
-/// Waits for the next audio, opening or switching the device first when needed.
-fn record(
-    stream: &mut Option<Stream>,
-    front: &mut FrontEnd,
-    chunks: &mut Vec<AudioChunk>,
-) -> Result<()> {
-    if stream.as_mut().is_some_and(|s| s.device_changed()) {
-        tracing::info!("Default output device changed");
-        *stream = None;
-    }
-    let s = match stream {
-        Some(s) => s,
-        None => {
-            let s = Stream::open()?;
-            front.set_format(s.rate, s.channels)?;
-            stream.insert(s)
-        }
+/// The devices to record, and the mixer for them.
+fn open_sources(cfg: &Config) -> Result<(Vec<Source>, FrontEnd)> {
+    let microphones: &[bool] = match cfg.listen {
+        Listen::Pc => &[false],
+        Listen::Both => &[false, true],
+        Listen::Mic => &[true],
     };
-    s.read(front, chunks)
+    let input = |&microphone: &bool| Input { rate: 48_000, channels: 2, microphone };
+    let front = FrontEnd::new(cfg.silence_rms, &microphones.iter().map(input).collect::<Vec<_>>())?;
+    let source = |&microphone: &bool| Source { microphone, stream: None, failed: None };
+    Ok((microphones.iter().map(source).collect(), front))
+}
+
+/// A device that is recorded, and found again when it is unplugged or replaced.
+struct Source {
+    microphone: bool,
+    stream: Option<Stream>,
+    /// When it was last tried in vain.
+    failed: Option<Instant>,
+}
+
+impl Source {
+    fn close(&mut self) {
+        (self.stream, self.failed) = (None, None);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.stream.as_ref().is_none_or(|s| s.idle)
+    }
+
+    /// Takes in what the device has, waiting up to `wait` milliseconds for it.
+    fn record(
+        &mut self,
+        n: usize,
+        wait: u32,
+        front: &mut FrontEnd,
+        chunks: &mut Vec<AudioChunk>,
+        emit: &Emit,
+    ) {
+        if self.failed.is_some_and(|at| at.elapsed() < RETRY) {
+            return std::thread::sleep(Duration::from_millis(wait.into()));
+        }
+        match self.try_record(n, wait, front, chunks) {
+            Ok(()) if self.failed.take().is_some() => emit(Event::Recovered),
+            Ok(()) => {}
+            Err(e) => {
+                self.stream = None;
+                if self.failed.replace(Instant::now()).is_none() {
+                    let text = if self.microphone {
+                        "The microphone cannot be used. Plug one in, or allow it in Windows \
+                         Settings under Privacy, Microphone"
+                    } else {
+                        "No speakers or headphones found to record from"
+                    };
+                    tracing::warn!("{text}: {e:#}");
+                    emit(Event::Problem { text: text.into() });
+                }
+            }
+        }
+    }
+
+    fn try_record(
+        &mut self,
+        n: usize,
+        wait: u32,
+        front: &mut FrontEnd,
+        chunks: &mut Vec<AudioChunk>,
+    ) -> Result<()> {
+        if self.stream.as_mut().is_some_and(|s| s.device_changed()) {
+            tracing::info!("The default audio device changed");
+            self.stream = None;
+        }
+        let stream = match &mut self.stream {
+            Some(s) => s,
+            None => {
+                let s = Stream::open(self.microphone)?;
+                front.set_format(n, s.rate, s.channels)?;
+                self.stream.insert(s)
+            }
+        };
+        stream.read(n, wait, front, chunks)
+    }
 }
 
 fn send_chunks(tx: &Sender<Msg>, chunks: &mut Vec<AudioChunk>, media: &VideoClock) -> Result<()> {
@@ -281,6 +334,7 @@ struct Stream {
     capture: AudioCaptureClient,
     ready: Handle,
     enumerator: DeviceEnumerator,
+    direction: Direction,
     device_id: String,
     checked: Instant,
     rate: usize,
@@ -291,10 +345,26 @@ struct Stream {
 }
 
 impl Stream {
-    fn open() -> Result<Self> {
+    fn open(microphone: bool) -> Result<Self> {
+        let stream = Self::prepare(microphone)?;
+        stream.client.start_stream()?;
+        tracing::info!("Recording at {} Hz, {} channels", stream.rate, stream.channels);
+        Ok(stream)
+    }
+
+    /// Everything but the start, so nothing is heard yet.
+    fn prepare(microphone: bool) -> Result<Self> {
+        let direction = if microphone { Direction::Capture } else { Direction::Render };
         let enumerator = DeviceEnumerator::new()?;
-        let device = enumerator.get_default_device(Direction::Render)?;
+        let device = enumerator.get_default_device(direction)?;
         let mut client = device.get_iaudioclient()?;
+        if microphone {
+            // Asks for what calls use: less echo and noise, where the device can do that.
+            let call = AudioClientProperties::new().set_category(StreamCategory::Communications);
+            if let Err(e) = client.set_properties(call) {
+                tracing::debug!("No echo reduction: {e}");
+            }
+        }
         let mix = client.get_mixformat()?;
         let (rate, channels) = (mix.get_samplespersec() as usize, mix.get_nchannels() as usize);
         // Same rate and channels as the device. Windows converts the sample type if it must.
@@ -305,14 +375,13 @@ impl Stream {
         client.initialize_client(&format, Direction::Capture, mode, None)?;
         let ready = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
-        client.start_stream()?;
-        let name = device.get_friendlyname().unwrap_or_default();
-        tracing::info!("Recording \"{name}\" at {rate} Hz, {channels} channels");
+        tracing::info!("Using \"{}\"", device.get_friendlyname().unwrap_or_default());
         Ok(Self {
             client,
             capture,
             ready,
             enumerator,
+            direction,
             device_id: device.get_id()?,
             checked: Instant::now(),
             rate,
@@ -328,13 +397,21 @@ impl Stream {
             return false;
         }
         self.checked = Instant::now();
-        let current = self.enumerator.get_default_device(Direction::Render);
+        let current = self.enumerator.get_default_device(self.direction);
         current.and_then(|d| d.get_id()).is_ok_and(|id| id != self.device_id)
     }
 
-    fn read(&mut self, front: &mut FrontEnd, chunks: &mut Vec<AudioChunk>) -> Result<()> {
-        // A timeout is normal when nothing plays. A lost device fails the next call instead.
-        self.ready.wait_for_event(WAIT_MS).ok();
+    fn read(
+        &mut self,
+        n: usize,
+        wait: u32,
+        front: &mut FrontEnd,
+        chunks: &mut Vec<AudioChunk>,
+    ) -> Result<()> {
+        if wait > 0 {
+            // A timeout is normal when nothing plays. A lost device fails the next call instead.
+            self.ready.wait_for_event(wait).ok();
+        }
         while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             let info = self.capture.read_from_device_to_deque(&mut self.bytes)?;
             if info.flags.data_discontinuity {
@@ -349,7 +426,7 @@ impl Stream {
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b));
-        front.push(samples, chunks)?;
+        front.push(n, samples, chunks)?;
         self.bytes.clear();
         Ok(())
     }
@@ -358,5 +435,21 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.client.stop_stream().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the devices of a real PC. Nothing is recorded.
+    #[test]
+    #[ignore]
+    fn the_default_devices_can_be_opened() {
+        wasapi::initialize_mta().ok().unwrap();
+        for microphone in [false, true] {
+            let stream = Stream::prepare(microphone).unwrap();
+            println!("microphone {microphone}: {} Hz, {} channels", stream.rate, stream.channels);
+        }
     }
 }

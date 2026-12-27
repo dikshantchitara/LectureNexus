@@ -4,6 +4,12 @@
 # An entry of [models], or "auto" to tell English and Hinglish apart while the teacher talks.
 language = "auto"
 
+# What the next recording is: "exam" for a lecture, "meeting", or "summary" for anything else.
+kind = "exam"
+
+# What to record: "pc" for the sound of this PC, "both" to add the microphone, or "mic" alone.
+listen = "pc"
+
 # Where notes are saved. Empty means Documents\CrashNotes.
 output_dir = ''
 
@@ -41,12 +47,24 @@ path = ''
 parent = ''
 auto_send = true
 
-# Exam notes written by a language model: one at NVIDIA if there are keys for it, which live in
-# Windows Credential Manager, or else one on this PC, run by Ollama. Empty names pick for you.
+# Notes written by a language model. The keys for online services live in Windows Credential Manager.
 [exam_notes]
 auto_write = true
-nvidia_model = ''
+# The service to ask first, or "local" to never go online. Empty picks one. If it cannot help, the
+# other services with keys are asked, and then the model on this PC, which Ollama runs.
+service = ''
 local_model = ''
+# "english", "hinglish", "hindi", or "spoken" for the language of the recording.
+language = "english"
+# "short", "normal" or "full".
+length = "normal"
+# Has online models check their notes against the transcript. Better, but takes twice as long.
+double_check = true
+# The address of a service of your own.
+custom_url = ''
+
+# The models to use at each service, best first. The others are backups.
+[exam_notes.models]
 
 # Global shortcuts. Change one if another app already uses it.
 [hotkeys]
@@ -56,6 +74,18 @@ export = "Ctrl+Alt+S"
 
 # Case-insensitive regular expressions that flag sentences.
 [cues]
+action = [
+    '\baction items?\b', '\bto-?do\b', '\bfollow[- ]up\b', '\bdeadline\b', '\bnext steps?\b',
+    '\b(?:i|we|you|he|she|they)(?:.ll| will| need to| have to| should) (?:send|share|check|call|write|prepare|schedule|update|review|fix|finish|book|set up|create|talk to|look into|get back)\b',
+    '\b(?:can|could) you (?:please )?(?:send|share|check|call|write|prepare|schedule|update|review|fix|finish|book|create)\b',
+    '\bby (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|next week|end of)\b',
+    '\b(?:kar|bhej|bana|bata|dekh|likh) (?:dena|dunga|doonga|dungi|doongi|denge|lena|lunga|lungi|lenge)\b',
+    '\bkarna (?:hai|hoga|padega)\b', '\bkal tak\b',
+]
+decision = [
+    '\b(?:we|they) (?:have )?(?:decided|agreed)\b', '\bdecision\b', '\blet(?:.?s| us) go with\b',
+    '\bfinali[sz]ed?\b', '\bapproved\b', '\btay (?:hai|hua|kiya)\b', '\bfinal (?:hai|karte|kar)\b',
+]
 alert = [
     '\bimportant\b', '\binterview', '\bfrequently asked\b', '\bremember\b', '\bkey takeaway',
     '\bin summary\b', '\bbottom line\b', '\bgotcha', '\bedge case', '\b(?:on|in) the exam\b',

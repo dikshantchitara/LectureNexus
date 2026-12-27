@@ -154,7 +154,7 @@ fn serve() -> Result<Option<Server>> {
     }
     let server = Server::spawn(&program().context("Ollama is not installed")?)?;
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(20) {
+    while started.elapsed() < Duration::from_secs(60) {
         if answers() {
             return Ok(Some(server));
         }

@@ -1,5 +1,6 @@
 use super::Notes;
 use super::text::Sentence;
+use crate::config::Style;
 use crate::media::Video;
 use crate::session::Segment;
 use anyhow::{Context, Result};
@@ -9,8 +10,10 @@ use std::path::Path;
 
 pub struct Header<'a> {
     pub video: Option<&'a Video>,
+    pub style: Style,
     pub started: DateTime<Local>,
     pub duration: f64,
+    /// The speech model, or empty if that is not known any more.
     pub model: &'a str,
     /// Seconds of audio that could not be transcribed.
     pub skipped: f64,
@@ -22,12 +25,15 @@ pub fn head(header: &Header) -> String {
     let secs = header.duration.round() as u64;
     let _ = write!(
         md,
-        "# {}\n- **Duration:** {}m {:02}s | **Model:** {}\n",
+        "# {}\n- **Duration:** {}m {:02}s",
         header.title(),
         secs / 60,
-        secs % 60,
-        header.model
+        secs % 60
     );
+    if !header.model.is_empty() {
+        let _ = write!(md, " | **Model:** {}", header.model);
+    }
+    md.push('\n');
     if let Some(video) = header.video {
         let _ = writeln!(md, "- **Recorded:** {}", header.started.format("%Y-%m-%d %H:%M"));
         if !video.author.is_empty() {
@@ -42,6 +48,17 @@ pub fn head(header: &Header) -> String {
 
 pub fn render(header: &Header, notes: &Notes) -> String {
     let mut md = head(header);
+    let meeting = header.style == Style::Meeting;
+    if meeting {
+        section(&mut md, "✅ Decisions", &notes.decisions);
+        md.push_str("\n## 📌 Action Items\n");
+        if notes.actions.is_empty() {
+            md.push_str("_None found._\n");
+        }
+        for s in &notes.actions {
+            task(&mut md, s.start, &one_line(&s.text));
+        }
+    }
     md.push_str("\n## 🔑 Key Concepts & Terms\n");
     if notes.terms.is_empty() {
         md.push_str("_None found._\n");
@@ -49,8 +66,10 @@ pub fn render(header: &Header, notes: &Notes) -> String {
         let terms: Vec<_> = notes.terms.iter().map(|t| format!("`{t}`")).collect();
         let _ = writeln!(md, "- {}", terms.join(", "));
     }
-    section(&mut md, "⚡ High-Priority Interview & Exam Callouts", &notes.callouts);
-    md.push_str("\n## 📝 Chronological Crash Notes\n");
+    if header.style == Style::Exam {
+        section(&mut md, "⚡ High-Priority Interview & Exam Callouts", &notes.callouts);
+    }
+    let _ = writeln!(md, "\n## {}", if meeting { "📝 Discussion" } else { "📝 Chronological Crash Notes" });
     if notes.topics.is_empty() {
         md.push_str("_None found._\n");
     }
@@ -65,7 +84,9 @@ pub fn render(header: &Header, notes: &Notes) -> String {
             bullet(&mut md, s.start, &s.text);
         }
     }
-    section(&mut md, "📖 Definitions & Formulas", &notes.definitions);
+    if !meeting {
+        section(&mut md, "📖 Definitions & Formulas", &notes.definitions);
+    }
     transcript(&mut md, &notes.transcript);
     md
 }
@@ -79,10 +100,15 @@ pub fn transcript(md: &mut String, segments: &[Segment]) {
 }
 
 impl Header<'_> {
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
+        let kind = match self.style {
+            Style::Exam => "Lecture Crash Notes",
+            Style::Meeting => "Meeting",
+            Style::Summary => "Recording",
+        };
         match self.video {
             Some(v) => one_line(&v.title),
-            None => format!("Lecture Crash Notes — {}", self.started.format("%Y-%m-%d %H:%M")),
+            None => format!("{kind} — {}", self.started.format("%Y-%m-%d %H:%M")),
         }
     }
 }
@@ -113,6 +139,11 @@ fn section(md: &mut String, title: &str, sentences: &[Sentence]) {
 fn bullet(md: &mut String, start: f64, text: &str) {
     // "vector<int>" would otherwise vanish as an unknown HTML tag.
     let _ = writeln!(md, "- `[{}]` {}", timestamp(start), text.replace('<', "&lt;"));
+}
+
+/// A line with a box to tick. `text` must be safe already.
+pub fn task(md: &mut String, start: f64, text: &str) {
+    let _ = writeln!(md, "- [ ] `[{}]` {text}", timestamp(start));
 }
 
 /// `MM:SS`, or `H:MM:SS` from one hour on, like video players show it.
@@ -156,6 +187,7 @@ Thank you.";
         let notes = engine.build(&segments);
         let header = Header {
             video: None,
+            style: Style::Exam,
             started: Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 0).unwrap(),
             duration: 84.0,
             model: "ggml-base.en-q5_1",
@@ -188,6 +220,28 @@ Thank you.";
         let md = render(&Header { video: Some(&video), ..header }, &notes);
         assert!(md.starts_with("# Hash &lt;b>Tables&lt;/b> # x\n"), "{md}");
         assert!(md.contains("- **From:** CS Channel\n"));
+    }
+
+    #[test]
+    fn meetings_get_tasks_without_any_model() {
+        let said = ["We have decided to launch in June.", "Priya, can you send the budget by Friday?"];
+        let segments: Vec<Segment> = (0..)
+            .zip(said)
+            .map(|(i, l)| Segment { start: i as f64 * 6.0, end: i as f64 * 6.0 + 6.0, text: l.into() })
+            .collect();
+        let header = Header {
+            video: None,
+            style: Style::Meeting,
+            started: Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 0).unwrap(),
+            duration: 12.0,
+            model: "m",
+            skipped: 0.0,
+        };
+        let md = render(&header, &NoteEngine::new(&Config::parse("").unwrap()).unwrap().build(&segments));
+        assert!(md.starts_with("# Meeting — 2026-01-02 03:04\n"), "{md}");
+        assert!(md.contains("Decisions\n- `[00:00]` We have decided to launch in June.\n"), "{md}");
+        assert!(md.contains("- [ ] `[00:06]` Priya, can you send the budget by Friday?\n"), "{md}");
+        assert!(!md.contains("Exam"), "{md}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Each note has a twin in the transcripts folder that holds it exactly as the app wrote it. A note
 //! that differs from its twin was edited, and is never overwritten by a recording.
 
-use crate::config::Config;
+use crate::config::{Config, Style};
 use crate::connect::writer::Writer;
 use crate::nlp::{NoteEngine, exporter};
 use crate::session::{self, TRANSCRIPTS, Transcript};
@@ -93,16 +93,17 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
             .flat_map(|l| l.split('`').skip(1).step_by(2))
             .map(str::to_owned)
             .collect(),
-        callouts: times("Callouts"),
+        callouts: [times("Callouts"), times("Decisions"), times("Action Items")].concat(),
         definitions: times("Definitions"),
-        exam: text.contains(study::MARK),
+        exam: study::is_written_by_model(text),
         edited: is_edited(root, path),
         length: text.lines().filter_map(line_time).max().unwrap_or(0),
     }
 }
 
-/// The time of a "- `[MM:SS]` text" line, in seconds.
+/// The time of a "- `[MM:SS]` text" line, in seconds. It may have a box to tick.
 fn line_time(line: &str) -> Option<u64> {
+    let line = &line.replacen("- [ ] ", "- ", 1).replacen("- [x] ", "- ", 1);
     let (time, _) = line.strip_prefix("- `[")?.split_once(']')?;
     time.split(':').try_fold(0, |total, part| Some(total * 60 + part.parse::<u64>().ok()?))
 }
@@ -172,16 +173,17 @@ fn transcript_of(root: &Path, note: &Path) -> Result<PathBuf> {
     let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
     // Lectures without a video are named by date, in two ways.
     let stem = stem.split(" (updated").next().unwrap_or_default();
-    let dated = twin.with_file_name(format!("{}.txt", stem.replace("_lecture_notes", "_transcript")));
+    let dated = twin.with_file_name(format!("{}.txt", session::transcript_stem(stem)));
     Ok(dated)
 }
 
 fn header(transcript: &Transcript) -> exporter::Header<'_> {
     exporter::Header {
         video: transcript.video.as_ref(),
+        style: transcript.style,
         started: transcript.started,
         duration: transcript.segments.iter().fold(0.0, |end, s| s.end.max(end)),
-        model: "from transcript",
+        model: "",
         skipped: 0.0,
     }
 }
@@ -190,18 +192,110 @@ pub fn render(cfg: &Config, transcript: &Transcript) -> Result<String> {
     Ok(exporter::render(&header(transcript), &NoteEngine::new(cfg)?.build(&transcript.segments)))
 }
 
-/// Has a language model write exam notes in place of a note. A note that the user edited is kept,
-/// and the exam notes go next to it. Returns the file written.
-pub fn write_exam_notes(cfg: &Config, writer: &Writer, note: &Path) -> Result<PathBuf> {
+/// Has a language model write better notes in place of a note. A note that the user edited is
+/// kept, and the new one goes next to it. `style` changes what kind of recording it is taken for.
+/// Returns the file written.
+pub fn write_with_model(
+    cfg: &Config,
+    writer: &Writer,
+    note: &Path,
+    style: Option<Style>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<PathBuf> {
     let root = &cfg.output_dir;
-    let transcript = session::read_transcript(&transcript_of(root, note)?)
+    let mut transcript = session::read_transcript(&transcript_of(root, note)?)
         .context("This note has no transcript to work from")?;
+    transcript.style = style.unwrap_or(transcript.style);
     // Cleaned of sounds and stuck repetitions.
     let lines = NoteEngine::new(cfg)?.build(&transcript.segments).transcript;
-    let (guide, model) = study::make(writer, &lines)?;
+    let about = about(&transcript);
+    let (guide, model) =
+        study::make(writer, &cfg.exam_notes, transcript.style, &about, &lines, progress)?;
     let fresh = study::render(&header(&transcript), &model, &guide, &lines);
-    let fresh = keep_title(note, fresh)?;
+    let mut fresh = keep_title(note, fresh)?;
+    // A date says little, so a recording without a name gets one.
+    let unnamed = fresh.lines().next().is_some_and(|l| l.contains(" — 20"));
+    if transcript.video.is_none() && unnamed && !guide.title.trim().is_empty() {
+        let rest = fresh.split_once('\n').map_or("", |(_, rest)| rest);
+        fresh = format!("# {}\n{rest}", exporter::one_line(&guide.title));
+    }
     save_generated(root, note, &fresh)
+}
+
+/// What helps a model to understand a transcript.
+fn about(transcript: &Transcript) -> String {
+    let mut about = format!("Title: {}\n", header(transcript).title());
+    if let Some(author) = transcript.video.as_ref().map(|v| &v.author).filter(|a| !a.is_empty()) {
+        about += &format!("From: {author}\n");
+    }
+    if transcript.segments.iter().any(|s| s.text.starts_with("Me: ")) {
+        about += "\"Me:\" marks the person who recorded this, and \"Others:\" everyone else.\n";
+    }
+    about
+}
+
+/// Answers a question about a note from its transcript.
+pub fn ask(cfg: &Config, writer: &Writer, note: &Path, question: &str) -> Result<serde_json::Value> {
+    let transcript = session::read_transcript(&transcript_of(&cfg.output_dir, note)?)
+        .context("This note has no transcript to look in")?;
+    let lines = NoteEngine::new(cfg)?.build(&transcript.segments).transcript;
+    study::answer(writer, &about(&transcript), &lines, question)
+}
+
+/// A note in another form: "srt" for subtitles, "cards" for a table that Anki and other flashcard
+/// apps can import. "md" is the note as it is.
+pub fn export(root: &Path, note: &Path, form: &str) -> Result<String> {
+    let markdown = std::fs::read_to_string(note).context("Cannot open this note")?;
+    match form {
+        "md" => Ok(markdown),
+        "srt" => {
+            let transcript = session::read_transcript(&transcript_of(root, note)?)
+                .context("This note has no transcript to make subtitles from")?;
+            Ok(subtitles(&transcript.segments))
+        }
+        "cards" => {
+            let cards = cards(&markdown);
+            ensure!(!cards.is_empty(), "There are no questions or definitions in this note");
+            let cell = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+            // The mark at the start makes Excel read it as UTF-8.
+            Ok(cards.iter().fold("\u{feff}".to_owned(), |csv, (front, back)| {
+                csv + &format!("{},{}\r\n", cell(front), cell(back))
+            }))
+        }
+        _ => bail!("Unknown form {form}"),
+    }
+}
+
+fn subtitles(segments: &[session::Segment]) -> String {
+    let time = |seconds: f64| {
+        let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+        let (s, ms) = (ms / 1000, ms % 1000);
+        format!("{:02}:{:02}:{:02},{ms:03}", s / 3600, s / 60 % 60, s % 60)
+    };
+    let mut srt = String::new();
+    for (n, s) in segments.iter().enumerate() {
+        srt += &format!("{}\n{} --> {}\n{}\n\n", n + 1, time(s.start), time(s.end), s.text);
+    }
+    srt
+}
+
+/// Questions with answers and terms with meanings.
+fn cards(markdown: &str) -> Vec<(String, String)> {
+    let plain = |text: &str| text.replace("**", "").replace('`', "").replace("&lt;", "<");
+    let mut cards = Vec::new();
+    let mut question = None;
+    for line in markdown.lines().take_while(|l| !l.starts_with("<details>")) {
+        if let Some(answer) = line.strip_prefix("  - ") {
+            cards.extend(question.take().map(|q| (q, plain(answer))));
+            continue;
+        }
+        question = line.strip_prefix("- **").and_then(|l| l.strip_suffix("**")).map(plain);
+        let definition = line.strip_prefix("- `[").and_then(|l| l.split_once("]` **"));
+        if let Some((term, meaning)) = definition.and_then(|(_, l)| l.split_once("**: ")) {
+            cards.push((plain(term), plain(meaning)));
+        }
+    }
+    cards
 }
 
 /// Puts the title of the present note on its new version, because the user may have chosen it.
@@ -326,6 +420,17 @@ mod tests {
     }
 
     #[test]
+    fn notes_become_flashcards_and_subtitles() {
+        let note = "# x\n## 📖 Definitions & Formulas\n- `[00:40]` **Heap**: a \"tree\" with `n` nodes\n\
+            ## Q\n- **What is &lt;T>?**\n  - A type.\n- **Lost**\n- `[00:41]` no card\n<details>\n- `[00:40]` **no**: x\n";
+        let expected = [("Heap", "a \"tree\" with n nodes"), ("What is <T>?", "A type.")];
+        assert_eq!(cards(note), expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        let line = session::Segment { start: 3661.5, end: 3663.0, text: "hi".into() };
+        assert_eq!(subtitles(&[line]), "1\n01:01:01,500 --> 01:01:03,000\nhi\n\n");
+        assert_eq!(line_time("- [x] `[01:05]` done"), Some(65));
+    }
+
+    #[test]
     fn paths_cannot_leave_the_notes_folder() {
         let root = Path::new("C:/notes");
         assert!(resolve(root, "A/b.md").is_ok());
@@ -340,9 +445,9 @@ mod tests {
         let cfg = Config { output_dir: root.clone(), ..Config::parse("").unwrap() };
         let video = crate::media::Video { title: "Trees".into(), author: "CS".into() };
         let mut session =
-            session::Session::open(&root, Some(video), chrono::Local::now(), 0.0).unwrap();
+            session::Session::open(&root, Some(video), Style::Exam, chrono::Local::now(), 0.0).unwrap();
         let text = "A heap is a tree. Remember that the root is the largest.".to_owned();
-        session.append(vec![session::Segment { start: 0.0, end: 9.0, text }], false, true).unwrap();
+        session.append(vec![session::Segment { start: 0.0, end: 9.0, text }], false, true, |_| None).unwrap();
         let note = session.notes_path.clone();
         assert_eq!(save_generated(&root, &note, "# Trees\nv1").unwrap(), note);
         assert_eq!(save_generated(&root, &note, "# Trees\nv2").unwrap(), note, "not edited yet");

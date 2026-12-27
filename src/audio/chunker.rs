@@ -21,9 +21,20 @@ pub struct AudioChunk {
     pub samples: Vec<f32>,
     /// The first second repeats the end of the previous chunk.
     pub overlaps_previous: bool,
+    /// With two sources, how loud each is: a pair for every 30 ms.
+    pub energy: Vec<[f32; 2]>,
 }
 
 impl AudioChunk {
+    /// Who is heard between two times in this chunk, when a microphone is recorded beside the PC.
+    /// The voices of others can come back through the microphone, but not louder than at the PC.
+    pub fn speaker(&self, from: f64, to: f64) -> Option<&'static str> {
+        let at = |t: f64| ((t.max(0.0) / 0.03) as usize).min(self.energy.len());
+        let sum = |n: usize| self.energy[at(from)..at(to)].iter().map(|e| e[n]).sum::<f32>();
+        let (others, me) = (sum(0), sum(1));
+        (others + me > 0.0).then_some(if me > others { "Me" } else { "Others" })
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.samples.len() as f64 / RATE as f64
     }
@@ -62,9 +73,9 @@ impl Chunker {
         }
     }
 
-    /// Session time covered so far, in seconds.
-    pub fn position(&self) -> f64 {
-        (self.pos + self.partial.len()) as f64 / RATE as f64
+    /// How much came in so far, in samples.
+    pub fn samples(&self) -> usize {
+        self.pos + self.partial.len()
     }
 
     /// Session time where the audio that is still waiting begins.
@@ -88,16 +99,6 @@ impl Chunker {
                 self.partial = frame;
                 self.partial.clear();
             }
-        }
-    }
-
-    pub fn push_silence(&mut self, seconds: f64, out: &mut Vec<AudioChunk>) {
-        let zeros = [0.0; FRAME];
-        let mut left = (seconds * RATE as f64) as usize;
-        while left > 0 {
-            let n = left.min(FRAME);
-            self.push(&zeros[..n], out);
-            left -= n;
         }
     }
 
@@ -164,6 +165,7 @@ impl Chunker {
                 start: (self.pos - self.buf.len()) as f64 / RATE as f64,
                 samples: self.buf[..len].to_vec(),
                 overlaps_previous: self.overlapped,
+                energy: Vec::new(),
             });
         }
     }
@@ -184,7 +186,7 @@ mod tests {
             if loud {
                 c.push(&tone(secs), &mut out);
             } else {
-                c.push_silence(secs, &mut out);
+                c.push(&vec![0.0; (secs * RATE as f64) as usize], &mut out);
             }
         }
         (c, out)
@@ -194,7 +196,7 @@ mod tests {
     fn dead_silence_and_clicks_produce_nothing() {
         let (c, out) = run(&[(60.0, false), (0.1, true), (10.0, false)]);
         assert!(out.is_empty());
-        assert!((c.position() - 70.1).abs() < 0.001);
+        assert!((c.samples() as f64 / RATE as f64 - 70.1).abs() < 0.001);
     }
 
     #[test]

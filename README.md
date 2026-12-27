@@ -1,16 +1,20 @@
 # LectureNexus
 
-A Windows app that listens to whatever your PC is playing, writes it down with Whisper on your own
-processor, and turns it into Markdown crash notes. It understands English, Hinglish, and lectures
-that switch between the two. The plain notes use no LLM, exam notes do and are optional.
+A Windows app that listens to lectures, meetings and videos, writes them down with Whisper on your own
+processor, and turns them into notes. It understands English, Hinglish, and speech that switches
+between the two. A language model can write the notes, online with your own keys or on this PC. Without
+one, the app picks the important lines itself.
 
-Nothing leaves your PC unless you connect Notion or NVIDIA yourself.
+Sound never leaves your PC. The text only does if you add a key for an online service or connect Notion.
 
 ## Use
 
 1. Open `LectureNexus.exe`.
-2. Play your lecture in any browser or player.
-3. Press **Start recording**. Press **Finish** at the end.
+2. Say what it is: a lecture, a meeting, or a talk or video.
+3. Play it, or join the call, and press **Start recording**. Press **Finish** at the end.
+
+**Make notes from a file** does the same for recordings you already have: MP3, M4A, WAV, MP4 and
+whatever else Windows can play.
 
 Closing the window keeps the app in the system tray, recording included. Quit from the tray icon.
 
@@ -18,17 +22,19 @@ Closing the window keeps the app in the system tray, recording included. Quit fr
 |---|---|
 | Record | Live transcript, with important lines underlined, definitions bracketed and complexities circled |
 | Notes | All notes in a folder tree, with search, a reader and an editor |
+| AI | Which language model writes the notes, your keys, and how the notes are written |
 | Connect | The notes folder, a copy to Obsidian or any other folder, and Notion |
-| Settings | Everything else: summary length, autosave, shortcuts, languages, cue phrases |
+| Settings | Saving, room noise, processor use and shortcuts. Speech models and cue phrases are under Advanced |
 | Log | What the app is doing |
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Alt+R` | Start or resume |
 | `Ctrl+Alt+P` | Pause |
-| `Ctrl+Alt+S` | Save now. While paused, finish the lecture |
+| `Ctrl+Alt+S` | Save now. While paused, finish the recording |
 
-If another program already uses a shortcut, Settings says so and lets you choose another.
+If another program already uses a shortcut, the app adds Shift to it by itself and shows that under
+Settings, where you can also choose your own.
 
 ## How notes are filed
 
@@ -38,6 +44,8 @@ Windows tells the app which video is playing, so each video gets its own file:
 Documents\CrashNotes\
   Channel name\
     Video title.md
+  Meetings\
+  Imported files\            made from a file
   Other lectures\            no video title was available
   transcripts\               raw text, written live, for recovery after a crash
 ```
@@ -47,29 +55,46 @@ Documents\CrashNotes\
 - A new video starts a new note by itself. Watching the rest of a video later continues its note.
 - Times are positions in the video where the player reports them, and recording time otherwise.
 
-## Exam notes
+## Meetings
 
-**Write exam notes** turns a note into a short revision sheet: the facts to remember, topics in short
-points, definitions, and likely questions whose answers open when you select them. **Exam notes for
-all** does it for every note that does not have them yet, and **Print or save as PDF** makes a copy
-for paper. The full transcript stays at the end of the note.
+Choosing **Meeting** adds your microphone to the sound of the PC, because a call does not play your own
+voice back to you. Lines are marked **Me** and **Others**, by which of the two is louder. Headphones make
+that more reliable. The whole call is one note, filed under Meetings, with decisions, action items to
+tick off, the discussion, and open questions.
 
-This needs a language model, set up under **Connect**. They are tried in this order:
+Tell everyone that you record. In many places the law asks for their consent.
 
-1. **NVIDIA**, with your own free keys from build.nvidia.com. The transcript is sent to NVIDIA. Several
-   keys share the load, and several models stand in for each other.
-2. **This PC**, through [Ollama](https://ollama.com). Nothing leaves the PC. The app offers to download
-   a model of 3.3 GB, and runs it only while it writes.
+## Notes written by AI
 
-Without either, or if both fail, you keep the notes that the app picks from the transcript itself.
-New lectures get exam notes by themselves when they finish, unless you quit the app right away.
-A language model can make mistakes, so check anything that looks odd against the transcript.
+The AI page takes keys for NVIDIA, Google Gemini, Groq, OpenRouter, OpenAI, Claude, Mistral, DeepSeek,
+xAI, and any other service that understands the same requests as OpenAI. Paste one key, several, or a
+whole `.env` text.
+
+- **Testing.** Each key is tested. The app picks promising models of the service, gives each a short
+  lecture with traps in it, and marks the answers. The best one is chosen and the others are kept as
+  backups. You can choose any other model, which is tested first. At paid services this costs a little.
+- **Backups.** If a key fails or is used up, the next key takes over, then the next model, then the next
+  service, then the model on this PC. If nothing works, the app says why, and you keep the notes that it
+  picks from the transcript itself.
+- **On this PC.** [Ollama](https://ollama.com) runs a model without the internet. The app offers to
+  download one of 3.3 GB, and runs it only while it writes. **Only this PC** turns online services off.
+- **Checking.** Online models check their notes against the transcript a second time. This can be
+  turned off.
+
+Notes can be exam notes with likely questions, meeting minutes, or a summary, in English, Hinglish, Hindi
+or the language of the recording. **Rewrite** turns one kind into another. **Ask a question** answers from
+the transcript and shows where it was said. A language model can make mistakes, so check anything that
+looks odd against the transcript, which stays at the end of the note.
+
+## Export
+
+**Export** prints a note or saves it as PDF, copies it for Word or email, and makes flashcards (CSV, for
+Anki or Excel), subtitles (SRT) or a Markdown copy.
 
 ## Editing
 
 Point at any line of a note to edit it, mark it as important or remove it. **Edit** opens the whole
-Markdown file, and unsaved text is kept if you leave. **Rewrite** makes the notes again from the
-transcript, shorter or longer. **Rename or move** sorts notes into your own folders. **Delete** uses
+Markdown file, and unsaved text is kept if you leave. **Rename or move** sorts notes into your own folders. **Delete** uses
 the Recycle Bin.
 
 A recording never overwrites a note you edited, here or in another program. Its new version is saved
@@ -92,13 +117,15 @@ Windows Credential Manager. Each channel becomes a page, with a page per lecture
 ## Command line
 
 ```
-lecturenexus wav lecture.wav          Turn a WAV file into notes
+lecturenexus file lecture.mp4         Turn an audio or video file into notes
+lecturenexus exam <note.md>           Have a language model write a note again
 lecturenexus notes <transcript.txt>   Rebuild notes, e.g. after a crash or a settings change
 lecturenexus record --seconds 60      Record without the window
 ```
 
-Settings are in `%APPDATA%\LectureNexus\config\config.toml`, which holds only what you changed. The
-log is `%LOCALAPPDATA%\LectureNexus\data\lecturenexus.log`.
+Settings are in `%APPDATA%\LectureNexus\config\config.toml`, which holds only what you changed. Keys
+are never in it. A file that cannot be read is kept as `config.damaged.toml`, and the app starts with
+its defaults. The log is `%LOCALAPPDATA%\LectureNexus\data\lecturenexus.log`.
 
 ## Building
 
@@ -117,7 +144,7 @@ unzip the wheel, and copy the DLL there. Next to it goes `include/stdbool.h`, wh
 as `_Bool`, `true` as `1` and `false` as `0`.
 
 ```
-cargo test --release
+cargo test                                 # add -- --include-ignored to check this PC's audio devices
 cargo build --release                      # needs the models folder next to the exe
 cargo build --release --features bundled   # one exe with both models inside
 ```
@@ -132,13 +159,18 @@ Windows 11 includes. For GPU builds, install the Vulkan or CUDA SDK and add `--f
 |---|---|
 | `src/app.rs` | Main thread: tray, shortcuts, window messages |
 | `src/window.rs`, `src/ui/` | The window and its page |
-| `src/audio/` | Producer thread: WASAPI loopback, resampling, silence gate, chunking |
+| `src/audio/` | Producer thread: PC sound and microphone, mixing, silence gate, chunking. Also reads files |
 | `src/media.rs` | Which video is playing, and where in it |
 | `src/engine.rs` | Consumer thread: Whisper, language switching, autosave |
 | `src/session.rs` | One document per video, its live backup, overlap removal |
 | `src/nlp/` | Cleaning, cue detection, topics, TextRank, key terms, Markdown |
 | `src/library.rs` | The notes folder: listing, editing, moving, and protecting edits |
-| `src/connect/` | Folder copy, Notion, Credential Manager |
+| `src/import.rs` | Notes from files, beside a running recording |
+| `src/study.rs` | What language models are asked, and the notes made from their answers |
+| `src/connect/writer.rs` | The order in which language models are asked |
+| `src/connect/service.rs`, `keys.rs` | Online services, their models and keys |
+| `src/connect/ollama.rs` | The model on this PC |
+| `src/connect/` | Also folder copy, Notion, Credential Manager |
 
 The Anek Latin font in `src/ui` is under the SIL Open Font License (`src/ui/OFL.txt`).
 `src/ui/WebView2Loader.dll` is Microsoft's, from the WebView2 SDK.

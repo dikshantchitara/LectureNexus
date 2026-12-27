@@ -1,3 +1,4 @@
+use crate::config::Style;
 use crate::media::Video;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
@@ -9,10 +10,25 @@ const HEADER: &str = "# LectureNexus transcript ";
 const HEADER_TIME: &str = "%Y-%m-%d %H:%M:%S";
 const TITLE: &str = "# Title: ";
 const AUTHOR: &str = "# From: ";
+const KIND: &str = "# Kind: ";
 /// Where raw transcripts live inside the notes folder.
 pub const TRANSCRIPTS: &str = "transcripts";
-/// Lectures without a known video.
-const UNTITLED_FOLDER: &str = "Other lectures";
+
+/// The folder for recordings without a known video, and the word for them in file names.
+fn place(style: Style) -> (&'static str, &'static str) {
+    match style {
+        Style::Exam => ("Other lectures", "lecture"),
+        Style::Meeting => ("Meetings", "meeting"),
+        Style::Summary => ("Other recordings", "recording"),
+    }
+}
+
+/// The transcript's file stem for a note named by date.
+pub fn transcript_stem(note: &str) -> String {
+    [Style::Exam, Style::Meeting, Style::Summary].into_iter().fold(note.to_owned(), |name, style| {
+        name.replace(&format!("_{}_notes", place(style).1), "_transcript")
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
@@ -27,6 +43,7 @@ pub struct Segment {
 pub struct Session {
     pub started: DateTime<Local>,
     pub video: Option<Video>,
+    pub style: Style,
     /// In time order.
     pub segments: Vec<Segment>,
     /// Seconds of audio that were lost.
@@ -38,6 +55,8 @@ pub struct Session {
     offset: f64,
     /// The last words added, to spot text repeated by overlapping chunks.
     tail: String,
+    /// Who spoke last, if that is known.
+    speaker: Option<&'static str>,
     backup: File,
 }
 
@@ -47,11 +66,12 @@ impl Session {
     pub fn open(
         output_dir: &Path,
         video: Option<Video>,
+        style: Style,
         started: DateTime<Local>,
         clock: f64,
     ) -> Result<Self> {
         let Some(video) = video else {
-            return Self::open_untitled(output_dir, started, clock);
+            return Self::open_untitled(output_dir, style, started, clock);
         };
         let folder =
             if video.author.is_empty() { "Other videos" } else { &file_name(&video.author) };
@@ -60,7 +80,8 @@ impl Session {
         let backup_path = output_dir.join(TRANSCRIPTS).join(folder).join(format!("{name}.txt"));
         let earlier = if backup_path.exists() { read_transcript(&backup_path).ok() } else { None };
         let is_new = !backup_path.exists();
-        let mut session = Self::create(output_dir, notes_path, &backup_path, Some(video), started)?;
+        let mut session =
+            Self::create(output_dir, notes_path, &backup_path, Some(video), style, started)?;
         if is_new {
             session.write_header()?;
         }
@@ -72,19 +93,26 @@ impl Session {
         Ok(session)
     }
 
-    fn open_untitled(output_dir: &Path, started: DateTime<Local>, clock: f64) -> Result<Self> {
+    fn open_untitled(
+        output_dir: &Path,
+        style: Style,
+        started: DateTime<Local>,
+        clock: f64,
+    ) -> Result<Self> {
+        let (folder, word) = place(style);
         let stamp = started.format("%Y-%m-%d_%H-%M");
         // Two recordings can start in the same minute. Never mix them up.
         for n in 1.. {
             let suffix = if n == 1 { String::new() } else { format!("_{n}") };
             let notes_path =
-                output_dir.join(UNTITLED_FOLDER).join(format!("{stamp}_lecture_notes{suffix}.md"));
+                output_dir.join(folder).join(format!("{stamp}_{word}_notes{suffix}.md"));
             let backup_path = output_dir
                 .join(TRANSCRIPTS)
-                .join(UNTITLED_FOLDER)
+                .join(folder)
                 .join(format!("{stamp}_transcript{suffix}.txt"));
             if !notes_path.exists() && !backup_path.exists() {
-                let mut session = Self::create(output_dir, notes_path, &backup_path, None, started)?;
+                let mut session =
+                    Self::create(output_dir, notes_path, &backup_path, None, style, started)?;
                 session.offset = -clock;
                 session.write_header()?;
                 return Ok(session);
@@ -98,6 +126,7 @@ impl Session {
         notes_path: PathBuf,
         backup_path: &Path,
         video: Option<Video>,
+        style: Style,
         started: DateTime<Local>,
     ) -> Result<Self> {
         for path in [notes_path.as_path(), backup_path] {
@@ -113,12 +142,14 @@ impl Session {
         Ok(Self {
             started,
             video,
+            style,
             segments: Vec::new(),
             skipped: 0.0,
             notes_path,
             root: root.to_owned(),
             offset: 0.0,
             tail: String::new(),
+            speaker: None,
             backup,
         })
     }
@@ -128,6 +159,10 @@ impl Session {
         if let Some(v) = &self.video {
             let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
             writeln!(self.backup, "{TITLE}{}\n{AUTHOR}{}", line(&v.title), line(&v.author))?;
+        }
+        if self.style != Style::Exam {
+            let style = serde_json::to_value(self.style)?;
+            writeln!(self.backup, "{KIND}{}", style.as_str().unwrap_or_default())?;
         }
         Ok(())
     }
@@ -139,24 +174,31 @@ impl Session {
     /// Adds one chunk's segments and returns them with their final times.
     /// `overlaps` means the chunk starts with audio that was already transcribed.
     /// `on_video_clock` means the times are already positions in the video.
+    /// `speaker` names who says a segment, which is written down when it changes.
     pub fn append(
         &mut self,
         mut new: Vec<Segment>,
         overlaps: bool,
         on_video_clock: bool,
+        speaker: impl Fn(&Segment) -> Option<&'static str>,
     ) -> Result<Vec<Segment>> {
         if overlaps {
             let tail: Vec<&str> = self.tail.split_whitespace().collect();
             drop_repeated_words(&tail, &mut new);
         }
-        if !on_video_clock {
-            for s in &mut new {
+        if let Some(last) = new.last() {
+            self.tail = last.text.clone();
+        }
+        for s in &mut new {
+            let who = speaker(s);
+            if let Some(name) = who.filter(|_| who != self.speaker) {
+                s.text = format!("{name}: {}", s.text);
+                self.speaker = who;
+            }
+            if !on_video_clock {
                 s.start += self.offset;
                 s.end += self.offset;
             }
-        }
-        if let Some(last) = new.last() {
-            self.tail = last.text.clone();
         }
         // Kept in memory first, so a full disk costs the backup but not the notes.
         for s in &new {
@@ -207,6 +249,7 @@ pub fn file_name(title: &str) -> String {
 pub struct Transcript {
     pub started: DateTime<Local>,
     pub video: Option<Video>,
+    pub style: Style,
     pub segments: Vec<Segment>,
 }
 
@@ -221,16 +264,17 @@ pub fn read_transcript(path: &Path) -> Result<Transcript> {
         .and_then(|t| NaiveDateTime::parse_from_str(t.trim(), HEADER_TIME).ok())
         .and_then(|t| Local.from_local_datetime(&t).earliest())
         .context("Not a LectureNexus transcript")?;
-    let field = |name| text.lines().take(3).find_map(|l| l.strip_prefix(name)).map(str::to_owned);
+    let field = |name| text.lines().take(4).find_map(|l| l.strip_prefix(name)).map(str::to_owned);
     let video =
         field(TITLE).map(|title| Video { title, author: field(AUTHOR).unwrap_or_default() });
+    let style = field(KIND).and_then(|k| serde_json::from_value(k.into()).ok()).unwrap_or_default();
     let mut segments = Vec::new();
     // A crash can leave the last line incomplete, so unreadable lines are skipped.
     for segment in text.lines().filter_map(parse_segment) {
         insert(&mut segments, segment);
     }
     ensure!(!segments.is_empty(), "The transcript is empty");
-    Ok(Transcript { started, video, segments })
+    Ok(Transcript { started, video, style, segments })
 }
 
 fn parse_segment(line: &str) -> Option<Segment> {
@@ -323,11 +367,11 @@ mod tests {
     fn untitled_recordings_never_collide_and_survive_a_crash() {
         let dir = temp_dir("untitled");
         let started = Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-        let mut a = Session::open(&dir, None, started, 100.0).unwrap();
-        let b = Session::open(&dir, None, started, 100.0).unwrap();
+        let mut a = Session::open(&dir, None, Style::Exam, started, 100.0).unwrap();
+        let b = Session::open(&dir, None, Style::Exam, started, 100.0).unwrap();
         assert_ne!(a.notes_path, b.notes_path);
 
-        let added = a.append(vec![seg(101.5, 103.25, "arr[0] --> [x] ok")], false, false).unwrap();
+        let added = a.append(vec![seg(101.5, 103.25, "arr[0] --> [x] ok")], false, false, |_| None).unwrap();
         assert_eq!(added, [seg(1.5, 3.25, "arr[0] --> [x] ok")], "time counts from the start");
         // What a crash in the middle of a write leaves behind.
         write!(a.backup, "[4.00 --> 5").unwrap();
@@ -343,16 +387,16 @@ mod tests {
         let dir = temp_dir("video");
         let video = Video { title: "Trees: Part 1/2?".into(), author: "CS Channel".into() };
         let day = |d| Local.with_ymd_and_hms(2026, 1, d, 9, 0, 0).unwrap();
-        let mut first = Session::open(&dir, Some(video.clone()), day(1), 0.0).unwrap();
+        let mut first = Session::open(&dir, Some(video.clone()), Style::Exam, day(1), 0.0).unwrap();
         assert!(first.notes_path.ends_with("CS Channel/Trees Part 1 2.md"));
-        first.append(vec![seg(60.0, 70.0, "late part"), seg(70.0, 80.0, "misheard")], false, true).unwrap();
+        first.append(vec![seg(60.0, 70.0, "late part"), seg(70.0, 80.0, "misheard")], false, true, |_| None).unwrap();
         drop(first);
 
-        let mut second = Session::open(&dir, Some(video.clone()), day(2), 5.0).unwrap();
+        let mut second = Session::open(&dir, Some(video.clone()), Style::Exam, day(2), 5.0).unwrap();
         assert_eq!(second.started, day(1));
         // Going back to the start, then hearing 70 to 80 again.
-        second.append(vec![seg(0.0, 10.0, "intro")], false, true).unwrap();
-        second.append(vec![seg(70.5, 80.5, "heard well")], false, true).unwrap();
+        second.append(vec![seg(0.0, 10.0, "intro")], false, true, |_| None).unwrap();
+        second.append(vec![seg(70.5, 80.5, "heard well")], false, true, |_| None).unwrap();
         let texts = |s: &[Segment]| s.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
         assert_eq!(texts(&second.segments), ["intro", "late part", "heard well"]);
         drop(second);

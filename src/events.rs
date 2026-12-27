@@ -19,8 +19,12 @@ pub enum Event {
     Lines { lines: Vec<Line> },
     /// `finished` means the document is complete for now, not just autosaved.
     Saved { path: PathBuf, finished: bool },
-    /// Exam notes are being written for this note, or are done.
-    Studying { path: PathBuf, on: bool },
+    /// A language model is writing notes for this one, so far this many percent, or is done.
+    Studying { path: PathBuf, on: bool, percent: usize },
+    /// A model was tried out. `grade` is from 0 to 100.
+    Tested { service: &'static str, model: String, seconds: f64, grade: Option<u32> },
+    /// A file is being turned into notes. An empty name means that all are done.
+    Importing { name: String, percent: u64, left: usize },
     /// Progress of a download, in percent.
     Downloading { percent: u64 },
     Problem { text: String },
