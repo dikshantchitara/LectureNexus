@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LectureNexus</title>
-  <meta name="description" content="Records lectures and meetings and writes the notes.">
+  <meta name="description" content="Records lectures and meetings as notes and videos.">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -13,7 +13,7 @@
     <a class="name" href="#record">LectureNexus</a>
     <nav aria-label="Main">
       <a href="#record">Record</a>
-      <a href="#notes">Notes</a>
+      <a href="#notes">Library</a>
       <a href="#ai">AI keys</a>
       <a href="#connect">Connect</a>
       <a href="#settings">Settings</a>
@@ -33,31 +33,44 @@
         <p id="timer" class="timer" hidden>0:00</p>
       </div>
 
-      <div class="stage">
-        <canvas id="voice" aria-hidden="true"></canvas>
-        <button id="start" class="primary start">Start recording</button>
-        <svg class="ring" aria-hidden="true" viewBox="0 0 320 130"><path pathLength="1" d="M52 24 C 120 2, 300 0, 308 62 C 314 118, 190 128, 120 124 C 40 120, 6 98, 12 60 C 18 26, 90 8, 190 10"/></svg>
-      </div>
-
-      <div class="controls">
-        <div class="setup">
-          <fieldset id="kind" class="choice"><legend>This is a</legend>
-            <label><input type="radio" name="kind" value="exam"><span>Lecture</span></label>
-            <label><input type="radio" name="kind" value="meeting"><span>Meeting</span></label>
-            <label><input type="radio" name="kind" value="summary"><span>Talk or video</span></label>
-          </fieldset>
-          <fieldset id="language" class="choice"><legend>They speak</legend></fieldset>
-          <label class="listen"><span>Listen to</span>
-            <select data-setting="listen">
-              <option value="pc">This PC</option>
-              <option value="both">This PC and my microphone</option>
-              <option value="mic">Only my microphone</option>
-            </select></label>
+      <div class="desk">
+        <figure id="shot" class="shot" hidden>
+          <img id="shot-picture" alt="What the video shows">
+          <figcaption><span id="shot-name"></span><button id="choose">Choose</button></figcaption>
+        </figure>
+        <div class="stage">
+          <canvas id="voice" aria-hidden="true"></canvas>
+          <button id="start" class="primary start">Start recording</button>
+          <svg class="ring" aria-hidden="true" viewBox="0 0 320 130"><path pathLength="1" d="M52 24 C 120 2, 300 0, 308 62 C 314 118, 190 128, 120 124 C 40 120, 6 98, 12 60 C 18 26, 90 8, 190 10"/></svg>
         </div>
-        <div class="buttons live-only">
-          <button id="pause">Pause</button>
-          <button id="save">Save now</button>
-          <button id="finish" class="primary">Finish</button>
+
+        <div class="controls">
+          <div class="setup">
+            <fieldset id="kind" class="choice"><legend>This is a</legend>
+              <label><input type="radio" name="kind" value="exam"><span>Lecture</span></label>
+              <label><input type="radio" name="kind" value="meeting"><span>Meeting</span></label>
+              <label><input type="radio" name="kind" value="summary"><span>Talk or video</span></label>
+            </fieldset>
+            <fieldset id="make" class="choice"><legend>Keep</legend>
+              <label><input type="radio" name="make" value="notes"><span>Notes</span></label>
+              <label><input type="radio" name="make" value="both"><span>Notes and video</span></label>
+              <label><input type="radio" name="make" value="video"><span>Only video</span></label>
+            </fieldset>
+            <fieldset id="language" class="choice"><legend>They speak</legend></fieldset>
+            <label class="listen"><span>Listen to</span>
+              <select data-setting="listen">
+                <option value="pc">This PC</option>
+                <option value="both">This PC and my microphone</option>
+                <option value="mic">Only my microphone</option>
+              </select></label>
+          </div>
+          <div class="buttons live-only">
+            <button id="pause">Pause</button>
+            <button id="mark-moment">Mark this moment</button>
+            <button id="microphone">Turn microphone off</button>
+            <button id="save">Save now</button>
+            <button id="finish" class="primary">Finish</button>
+          </div>
         </div>
       </div>
 
@@ -85,18 +98,26 @@
         <li data-kind="formula"><span></span> <b>0</b></li>
       </ul>
       <p id="waiting" class="quiet live-only">The first lines appear after about 20 seconds of speech. You can close this window, recording goes on in the tray.</p>
+      <form id="catch-up" class="catch-up live-only" hidden>
+        <label class="sr" for="live-question">Ask about what was said so far</label>
+        <input id="live-question" placeholder="Ask about what was said so far" autocomplete="off">
+        <button>Ask</button>
+        <button type="button" id="missed">What did I miss?</button>
+      </form>
+      <div id="live-answers" class="answers live-only" aria-live="polite"></div>
       <ol id="lines" class="lines" aria-live="off"></ol>
 
       <div id="recent" class="recent" hidden>
-        <h2>Latest notes</h2>
+        <h2>Latest recordings</h2>
         <ul class="note-list"></ul>
       </div>
     </section>
 
-    <section id="notes" aria-label="Notes" hidden>
+    <section id="notes" aria-label="Library" hidden>
       <div class="shelf">
-        <label class="search"><span class="sr">Search the notes</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
+        <label class="search"><span class="sr">Search the library</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
         <div class="buttons small">
+          <button id="ask-all">Ask all notes</button>
           <button id="study-all" hidden>AI notes for all</button>
           <button id="fold">Close all</button>
           <button id="browse">Open in Explorer</button>
@@ -208,8 +229,13 @@
 
       <h2>Recording</h2>
       <label class="check"><input type="checkbox" data-setting="follow_video"> Start a new note for each video, named after it</label>
-      <label class="check"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
-      <label class="row"><span>Save while recording</span>
+      <label class="row"><span>Video quality<small>The most that an hour can take. Still pictures take far less</small></span>
+        <select data-setting="quality">
+          <option value="small">Small, 0.7 GB an hour</option>
+          <option value="normal">Normal, 1.8 GB an hour</option>
+          <option value="sharp">Sharp, for large screens, 4 GB or more</option>
+        </select></label>
+      <label class="row"><span>Save notes while recording</span>
         <select data-setting="autosave_minutes">
           <option value="1">Every minute</option>
           <option value="5">Every 5 minutes</option>
@@ -243,6 +269,7 @@
       <div class="row"><span>Start or resume</span><button class="keys" data-hotkey="start"></button></div>
       <div class="row"><span>Pause</span><button class="keys" data-hotkey="pause"></button></div>
       <div class="row"><span>Save now<small>While paused, finishes the recording</small></span><button class="keys" data-hotkey="export"></button></div>
+      <div class="row"><span>Mark this moment<small>What was just said gets its own place in the notes</small></span><button class="keys" data-hotkey="mark"></button></div>
 
       <details class="advanced">
         <summary>Advanced</summary>
@@ -275,6 +302,13 @@
       <p class="path" id="log-path"></p>
     </section>
   </main>
+
+  <dialog id="targets" class="targets" aria-labelledby="targets-title">
+    <h2 id="targets-title">What should the video show?</h2>
+    <div id="target-list" class="target-list"></div>
+    <p class="quiet">For one browser tab, drag it out of its window first and choose its own window here. A window is recorded even while others cover it, but not while it is minimised.</p>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
 
   <div id="problem" class="problem" role="alert" hidden><p></p><button>Dismiss</button></div>
 </body>

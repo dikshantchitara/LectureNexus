@@ -16,6 +16,10 @@ pub enum Event {
     PlaybackEnded,
     /// A different video is being recorded.
     Video { video: Video },
+    /// The video that is being recorded is this large.
+    Filming { bytes: u64 },
+    /// The video ended by itself. `stop` means that the recording must end with it.
+    VideoEnded { text: String, stop: bool },
     Lines { lines: Vec<Line> },
     /// `finished` means the document is complete for now, not just autosaved.
     Saved { path: PathBuf, finished: bool },

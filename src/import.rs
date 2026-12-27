@@ -3,12 +3,13 @@
 
 use crate::audio::file::AudioFile;
 use crate::audio::{FrontEnd, Input};
-use crate::config::{Config, Settings};
+use crate::config::{Config, Make, Settings};
 use crate::engine::{Engine, Msg};
 use crate::events::{Emit, Event};
+use crate::library;
 use crate::media::{Video, VideoTime};
 use crate::session;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use crossbeam_channel::{Sender, bounded};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -65,7 +66,7 @@ pub fn run(cfg: &Config, files: &[PathBuf], emit: &Emit) -> Result<()> {
 fn import(settings: &Settings, file: &Path, progress: &(dyn Fn(u64) + Sync), emit: &Emit) -> Result<()> {
     // The live view belongs to the recording.
     let quiet = |event| {
-        if let Event::Problem { .. } | Event::Saved { finished: true, .. } = event {
+        if let Event::Problem { .. } = event {
             emit(event);
         }
     };
@@ -77,9 +78,17 @@ fn import(settings: &Settings, file: &Path, progress: &(dyn Fn(u64) + Sync), emi
         let saved = engine.join().map_err(|_| anyhow!("Transcription crashed, see the log"))?;
         fed.map(|()| saved)
     })?;
-    if saved.is_none() && !STOP.load(Ordering::Relaxed) {
-        bail!("No speech was found");
+    let Some(mut note) = saved else {
+        ensure!(STOP.load(Ordering::Relaxed), "No speech was found");
+        return Ok(());
+    };
+    // A video from the library gets its note right next to it.
+    let root = &settings.get().output_dir;
+    if let Ok(video) = file.strip_prefix(root) {
+        let text = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
+        note = library::relocate(root, &note, &text(video.parent().map(|p| p.as_os_str())), &text(video.file_stem()))?;
     }
+    emit(Event::Saved { path: note, finished: true });
     Ok(())
 }
 
@@ -96,24 +105,6 @@ pub fn feed(
     result
 }
 
-/// Phones and call apps reuse names like "recording", and one must never replace another.
-fn free_title(notes: &Path, stem: &str) -> String {
-    // Room for the number, because long names are cut.
-    let stem: String = stem.chars().take(90).collect();
-    let taken = |title: &str| {
-        let name = session::file_name(title);
-        notes.join(FOLDER).join(format!("{name}.md")).exists()
-            || notes.join(session::TRANSCRIPTS).join(FOLDER).join(format!("{name}.txt")).exists()
-    };
-    let mut title = stem.clone();
-    let mut n = 2;
-    while taken(&title) {
-        title = format!("{stem} ({n})");
-        n += 1;
-    }
-    title
-}
-
 fn feed_all(
     file: &Path,
     cfg: &Config,
@@ -124,9 +115,9 @@ fn feed_all(
     let input = Input { rate: audio.rate, channels: audio.channels, microphone: false };
     let mut front = FrontEnd::new(cfg.silence_rms, &[input])?;
     let gone = |_| anyhow!("Transcription stopped, see the log");
-    tx.send(Msg::Begin(chrono::Local::now(), cfg.kind)).map_err(gone)?;
-    let title = free_title(&cfg.output_dir, &file.file_stem().unwrap_or_default().to_string_lossy());
-    let video = Video { title, author: FOLDER.to_owned() };
+    tx.send(Msg::Begin(chrono::Local::now(), cfg.kind, Make::Notes)).map_err(gone)?;
+    let title = session::title_of(&file.file_stem().unwrap_or_default().to_string_lossy());
+    let video = session::unique(&cfg.output_dir, Video { title, author: FOLDER.to_owned() });
     tx.send(Msg::Video { video, at: 0.0 }).map_err(gone)?;
     let mut chunks = Vec::new();
     loop {
@@ -159,13 +150,17 @@ mod tests {
         let long = "x".repeat(200);
         std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
         std::fs::create_dir_all(dir.join(session::TRANSCRIPTS).join(FOLDER)).unwrap();
-        assert_eq!(free_title(&dir, "call"), "call");
+        let free = |title: &str| {
+            session::unique(&dir, Video { title: title.into(), author: FOLDER.into() }).title
+        };
+        assert_eq!(free("call"), "call");
         std::fs::write(dir.join(FOLDER).join("call.md"), "").unwrap();
         std::fs::write(dir.join("transcripts").join(FOLDER).join("call (2).txt"), "").unwrap();
-        assert_eq!(free_title(&dir, "call"), "call (3)");
-        let first = session::file_name(&free_title(&dir, &long));
+        std::fs::write(dir.join(FOLDER).join("call (3).mp4"), "").unwrap();
+        assert_eq!(free("call"), "call (4)");
+        let first = session::file_name(&free(&long));
         std::fs::write(dir.join(FOLDER).join(format!("{first}.md")), "").unwrap();
-        assert_ne!(session::file_name(&free_title(&dir, &long)), first);
+        assert_ne!(session::file_name(&free(&long)), first);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

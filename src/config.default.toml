@@ -7,7 +7,13 @@ language = "auto"
 # What the next recording is: "exam" for a lecture, "meeting", or "summary" for anything else.
 kind = "exam"
 
-# What to record: "pc" for the sound of this PC, "both" to add the microphone, or "mic" alone.
+# What a session leaves behind: "notes", "both" for notes and a video of the screen, or "video".
+make = "notes"
+
+# How videos are recorded: "small", "normal" (about 1.8 GB per hour at most) or "sharp".
+quality = "normal"
+
+# What to listen to: "pc" for the sound of this PC, "both" to add the microphone, or "mic" alone.
 listen = "pc"
 
 # Where notes are saved. Empty means Documents\CrashNotes.
@@ -71,6 +77,7 @@ custom_url = ''
 start = "Ctrl+Alt+R"
 pause = "Ctrl+Alt+P"
 export = "Ctrl+Alt+S"
+mark = "Ctrl+Alt+M"
 
 # Case-insensitive regular expressions that flag sentences.
 [cues]

@@ -1,17 +1,18 @@
 # LectureNexus
 
-A Windows app that listens to lectures, meetings and videos, writes them down with Whisper on your own
-processor, and turns them into notes. It understands English, Hinglish, and speech that switches
+A Windows app that records lectures, meetings and videos. It writes them down with Whisper on your own
+processor, turns them into notes, and keeps a video of the screen if you want one. It understands English, Hinglish, and speech that switches
 between the two. A language model can write the notes, online with your own keys or on this PC. Without
 one, the app picks the important lines itself.
 
-Sound never leaves your PC. The text only does if you add a key for an online service or connect Notion.
+Sound and video never leave your PC. The text only does if you add a key for an online service or connect Notion.
 
 ## Use
 
 1. Open `LectureNexus.exe`.
 2. Say what it is: a lecture, a meeting, or a talk or video.
-3. Play it, or join the call, and press **Start recording**. Press **Finish** at the end.
+3. Say what to keep: notes, notes and video, or only video.
+4. Play it, or join the call, and press **Start recording**. Press **Finish** at the end.
 
 **Make notes from a file** does the same for recordings you already have: MP3, M4A, WAV, MP4 and
 whatever else Windows can play.
@@ -21,16 +22,17 @@ Closing the window keeps the app in the system tray, recording included. Quit fr
 | Screen | What it does |
 |---|---|
 | Record | Live transcript, with important lines underlined, definitions bracketed and complexities circled |
-| Notes | All notes in a folder tree, with search, a reader and an editor |
-| AI | Which language model writes the notes, your keys, and how the notes are written |
+| Library | All notes and videos in a folder tree, with search, a player, a reader and an editor |
+| AI keys | Which language model writes the notes, your keys, and how the notes are written |
 | Connect | The notes folder, a copy to Obsidian or any other folder, and Notion |
-| Settings | Saving, room noise, processor use and shortcuts. Speech models and cue phrases are under Advanced |
+| Settings | Video quality, saving, room noise, processor use and shortcuts. Speech models and cue phrases are under Advanced |
 | Log | What the app is doing |
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Alt+R` | Start or resume |
 | `Ctrl+Alt+P` | Pause |
+| `Ctrl+Alt+M` | Mark this moment, to find it again in the note |
 | `Ctrl+Alt+S` | Save now. While paused, finish the recording |
 
 If another program already uses a shortcut, the app adds Shift to it by itself and shows that under
@@ -44,6 +46,7 @@ Windows tells the app which video is playing, so each video gets its own file:
 Documents\CrashNotes\
   Channel name\
     Video title.md
+    Video title.mp4          the recorded video, if you keep one
   Meetings\
   Imported files\            made from a file
   Other lectures\            no video title was available
@@ -64,9 +67,24 @@ tick off, the discussion, and open questions.
 
 Tell everyone that you record. In many places the law asks for their consent.
 
+## Video
+
+**Choose** picks the whole screen or one window. For one browser tab, drag it out of its window first
+and choose that window. A window is recorded even while others cover it, but not while it is minimised.
+The video has the sound of the PC, and your microphone if **Listen to** includes it. The microphone can
+be turned off and on during the recording. When the window is closed, the recording ends by itself.
+
+In the Library the video plays above its notes. Click a time to play from there, and turn on subtitles
+in the player. **Save a clip** cuts a part out without loss, **Save only the sound** makes an M4A.
+**Make notes from this video** writes notes for a video that has none.
+
+An hour takes 1.8 GB at most in normal quality, and far less when little moves. The recording ends
+before the disk is full. If the app or the PC crashes, the video up to that point is in the Library at
+the next start. Films and shows with copy protection stay black, which no recorder can change.
+
 ## Notes written by AI
 
-The AI page takes keys for NVIDIA, Google Gemini, Groq, OpenRouter, OpenAI, Claude, Mistral, DeepSeek,
+The AI keys page takes keys for NVIDIA, Google Gemini, Groq, OpenRouter, OpenAI, Claude, Mistral, DeepSeek,
 xAI, and any other service that understands the same requests as OpenAI. Paste one key, several, or a
 whole `.env` text.
 
@@ -83,7 +101,9 @@ whole `.env` text.
 
 Notes can be exam notes with likely questions, meeting minutes, or a summary, in English, Hinglish, Hindi
 or the language of the recording. **Rewrite** turns one kind into another. **Ask a question** answers from
-the transcript and shows where it was said. A language model can make mistakes, so check anything that
+the transcript and shows where it was said, and **Ask all notes** answers from everything in the Library.
+During a recording, **What did I miss?** sums up the last ten minutes. **AI tools** makes a quiz, a simple
+explanation, a cheat sheet, a follow-up email, an article, a translation, or anything you describe. A language model can make mistakes, so check anything that
 looks odd against the transcript, which stays at the end of the note.
 
 ## Export
@@ -120,7 +140,8 @@ Windows Credential Manager. Each channel becomes a page, with a page per lecture
 lecturenexus file lecture.mp4         Turn an audio or video file into notes
 lecturenexus exam <note.md>           Have a language model write a note again
 lecturenexus notes <transcript.txt>   Rebuild notes, e.g. after a crash or a settings change
-lecturenexus record --seconds 60      Record without the window
+lecturenexus record --seconds 60      Record without the window. Add --window <part of its title>
+                                      to choose what the video shows
 ```
 
 Settings are in `%APPDATA%\LectureNexus\config\config.toml`, which holds only what you changed. Keys
@@ -160,6 +181,7 @@ Windows 11 includes. For GPU builds, install the Vulkan or CUDA SDK and add `--f
 | `src/app.rs` | Main thread: tray, shortcuts, window messages |
 | `src/window.rs`, `src/ui/` | The window and its page |
 | `src/audio/` | Producer thread: PC sound and microphone, mixing, silence gate, chunking. Also reads files |
+| `src/film/` | Videos: the picture of a screen or window, the encoder, one clock for picture and sound, cutting |
 | `src/media.rs` | Which video is playing, and where in it |
 | `src/engine.rs` | Consumer thread: Whisper, language switching, autosave |
 | `src/session.rs` | One document per video, its live backup, overlap removal |

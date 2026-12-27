@@ -1,21 +1,20 @@
-use super::chunker::RATE;
 use anyhow::Result;
 use rubato::audioadapter_buffers::direct::SequentialSlice;
 use rubato::{Fft, FixedSync, Resampler as _};
 
-/// Streams interleaved audio at any rate into 16 kHz mono.
+/// Streams interleaved audio at any rate into mono at another.
 pub struct Resampler {
     channels: usize,
-    /// `None` when the source is already at 16 kHz.
+    /// `None` when the rates are the same.
     fft: Option<Fft<f32>>,
     pending: Vec<f32>,
     out: Vec<f32>,
 }
 
 impl Resampler {
-    pub fn new(rate: usize, channels: usize) -> Result<Self> {
-        let fft = (rate != RATE)
-            .then(|| Fft::new(rate, RATE, 1024, 1, FixedSync::Input))
+    pub fn new(from: usize, to: usize, channels: usize) -> Result<Self> {
+        let fft = (from != to)
+            .then(|| Fft::new(from, to, 1024, 1, FixedSync::Input))
             .transpose()?;
         let out = vec![0.0; fft.as_ref().map_or(0, |f| f.output_frames_max())];
         Ok(Self { channels, fft, pending: Vec::new(), out })
@@ -52,11 +51,12 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::chunker::RATE;
 
     #[test]
     fn stereo_tone_keeps_its_length_pitch_and_level() {
         for rate in [48_000, 44_100, 16_000] {
-            let mut r = Resampler::new(rate, 2).unwrap();
+            let mut r = Resampler::new(rate, RATE, 2).unwrap();
             let mut out = Vec::new();
             let tone = (0..rate * 2).flat_map(|i| {
                 let s = (i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5;

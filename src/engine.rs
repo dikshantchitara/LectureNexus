@@ -1,13 +1,13 @@
 //! Consumer thread: transcribes chunks with Whisper and writes the notes.
 
 use crate::audio::chunker::{AudioChunk, RATE};
-use crate::config::{AUTO, Config, Settings, Style};
+use crate::config::{AUTO, Config, Make, Settings, Style};
 use crate::events::{Emit, Event, Line};
 use crate::library;
 use crate::media::{Video, VideoTime};
 use crate::nlp::text::is_hinglish;
 use crate::nlp::{NoteEngine, exporter};
-use crate::session::{Segment, Session};
+use crate::session::{self, Segment, Session};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use crossbeam_channel::Receiver;
@@ -18,14 +18,19 @@ use whisper_rs::{
 };
 
 pub enum Msg {
-    Begin(DateTime<Local>, Style),
+    Begin(DateTime<Local>, Style, Make),
+    /// A video names the whole recording.
+    Title(Video),
     /// The audio that follows belongs to this video. `at` is the recording time in seconds.
     Video { video: Video, at: f64 },
     Audio { chunk: AudioChunk, video_time: Option<VideoTime> },
     /// Seconds of audio dropped because the queue was full.
     Skipped(f64),
+    /// The user marked this moment. `in_video` is its place in the video that plays.
+    Mark { at: f64, in_video: Option<f64> },
     Save,
-    Finish,
+    /// With the video that was recorded, if there is one.
+    Finish(Option<PathBuf>),
     Quit,
 }
 
@@ -63,10 +68,13 @@ pub struct Engine<'a> {
     started: DateTime<Local>,
     video: Option<Video>,
     style: Style,
+    make: Make,
     /// Recording time at which the current document began.
     began_at: f64,
     session: Option<Session>,
     skipped: f64,
+    /// Marks from before the first words.
+    marks: Vec<(f64, Option<f64>)>,
     /// When a save last happened, and whether there is anything new since.
     saved: Instant,
     unsaved: bool,
@@ -86,9 +94,11 @@ impl<'a> Engine<'a> {
             started: Local::now(),
             video: None,
             style: Style::Exam,
+            make: Make::Notes,
             began_at: 0.0,
             session: None,
             skipped: 0.0,
+            marks: Vec::new(),
             saved: Instant::now(),
             unsaved: false,
             last_path: None,
@@ -114,11 +124,27 @@ impl<'a> Engine<'a> {
                 (self.emit)(Event::Busy { busy });
             }
             match msg {
-                Msg::Begin(started, style) => {
+                Msg::Begin(started, style, make) => {
                     self.close();
-                    self.style = style;
+                    (self.style, self.make) = (style, make);
                     (self.started, self.video, self.began_at) = (started, None, 0.0);
                 }
+                Msg::Title(video) => {
+                    // The first words can be faster than the player.
+                    if self.session.is_none() {
+                        let video = session::unique(&self.settings.get().output_dir, video);
+                        (self.emit)(Event::Video { video: video.clone() });
+                        self.video = Some(video);
+                    }
+                }
+                Msg::Mark { at, in_video } => match &mut self.session {
+                    Some(session) => {
+                        if let Err(e) = session.mark(at, in_video) {
+                            self.report("Cannot write down the mark", &e);
+                        }
+                    }
+                    None => self.marks.push((at, in_video)),
+                },
                 Msg::Video { video, at } => {
                     self.close();
                     tracing::info!("Now recording \"{}\"", video.title);
@@ -137,13 +163,7 @@ impl<'a> Engine<'a> {
                         (self.emit)(Event::Problem { text: "No speech to save yet".into() });
                     }
                 }
-                Msg::Finish => {
-                    if self.session.is_none() {
-                        let text = "No speech was heard, so there are no notes".into();
-                        (self.emit)(Event::Problem { text });
-                    }
-                    self.close();
-                }
+                Msg::Finish(film) => self.finish(film),
                 Msg::Quit => {
                     self.close();
                     break;
@@ -174,12 +194,45 @@ impl<'a> Engine<'a> {
         Ok(&mut self.models[at])
     }
 
+    /// Ends the recording. Its video goes next to the note, under the same name.
+    fn finish(&mut self, film: Option<PathBuf>) {
+        let note = self.session.as_ref().map(|s| s.notes_path.clone());
+        if note.is_none() && self.make.notes() {
+            let text = match &film {
+                Some(_) => "No speech was heard, so there is only the video",
+                None => "No speech was heard, so there are no notes",
+            };
+            (self.emit)(Event::Problem { text: text.into() });
+        }
+        let kept = film.map(|film| {
+            let root = self.settings.get().output_dir.clone();
+            let place = match &note {
+                Some(note) => note.with_extension("mp4"),
+                None => session::video_place(&root, self.video.as_ref(), self.style, self.started),
+            };
+            library::keep_video(&film, &place).map(|()| place)
+        });
+        self.close();
+        match kept {
+            Some(Err(e)) => self.report("The video could not be put in its folder", &e),
+            Some(Ok(path)) => {
+                tracing::info!("Saved {}", path.display());
+                if note.is_none() {
+                    (self.emit)(Event::Saved { path: path.clone(), finished: true });
+                    self.last_path = Some(path);
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Saves and lets go of the current document.
     fn close(&mut self) {
         self.save(true);
         self.session = None;
         self.unsaved = false;
         self.skipped = 0.0;
+        self.marks.clear();
     }
 
     fn add(&mut self, chunk: AudioChunk, video_time: Option<VideoTime>) {
@@ -212,6 +265,11 @@ impl<'a> Engine<'a> {
             }
         };
         session.skipped += std::mem::take(&mut self.skipped);
+        for (at, in_video) in self.marks.drain(..) {
+            if let Err(e) = session.mark(at, in_video) {
+                tracing::error!("Cannot write down the mark: {e:#}");
+            }
+        }
         self.unsaved = true;
         let (start, rate) = video_time.map_or((chunk.start, 1.0), |v| (v.start, v.rate));
         let speaker = |s: &Segment| chunk.speaker((s.start - start) / rate, (s.end - start) / rate);
@@ -324,6 +382,7 @@ impl<'a> Engine<'a> {
             duration: s.end(),
             model: &self.models.iter().map(Model::name).collect::<Vec<_>>().join(", "),
             skipped: s.skipped,
+            marks: &s.marks,
         };
         let cfg = self.settings.get();
         // Also set after a failure, so that a full disk is retried at the normal pace.

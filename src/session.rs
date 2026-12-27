@@ -11,6 +11,7 @@ const HEADER_TIME: &str = "%Y-%m-%d %H:%M:%S";
 const TITLE: &str = "# Title: ";
 const AUTHOR: &str = "# From: ";
 const KIND: &str = "# Kind: ";
+const MARK: &str = "# Mark: ";
 /// Where raw transcripts live inside the notes folder.
 pub const TRANSCRIPTS: &str = "transcripts";
 
@@ -46,6 +47,8 @@ pub struct Session {
     pub style: Style,
     /// In time order.
     pub segments: Vec<Segment>,
+    /// Moments that the user marked, in seconds.
+    pub marks: Vec<f64>,
     /// Seconds of audio that were lost.
     pub skipped: f64,
     pub notes_path: PathBuf,
@@ -73,8 +76,7 @@ impl Session {
         let Some(video) = video else {
             return Self::open_untitled(output_dir, style, started, clock);
         };
-        let folder =
-            if video.author.is_empty() { "Other videos" } else { &file_name(&video.author) };
+        let folder = &folder_of(&video);
         let name = file_name(&video.title);
         let notes_path = output_dir.join(folder).join(format!("{name}.md"));
         let backup_path = output_dir.join(TRANSCRIPTS).join(folder).join(format!("{name}.txt"));
@@ -88,6 +90,7 @@ impl Session {
         if let Some(earlier) = earlier {
             session.started = earlier.started;
             session.segments = earlier.segments;
+            session.marks = earlier.marks;
         }
         session.offset = session.end() - clock;
         Ok(session)
@@ -110,7 +113,8 @@ impl Session {
                 .join(TRANSCRIPTS)
                 .join(folder)
                 .join(format!("{stamp}_transcript{suffix}.txt"));
-            if !notes_path.exists() && !backup_path.exists() {
+            let video = notes_path.with_extension("mp4");
+            if !notes_path.exists() && !backup_path.exists() && !video.exists() {
                 let mut session =
                     Self::create(output_dir, notes_path, &backup_path, None, style, started)?;
                 session.offset = -clock;
@@ -144,6 +148,7 @@ impl Session {
             video,
             style,
             segments: Vec::new(),
+            marks: Vec::new(),
             skipped: 0.0,
             notes_path,
             root: root.to_owned(),
@@ -165,6 +170,13 @@ impl Session {
             writeln!(self.backup, "{KIND}{}", style.as_str().unwrap_or_default())?;
         }
         Ok(())
+    }
+
+    /// Remembers a moment by its recording time, or its place in the video that plays.
+    pub fn mark(&mut self, at: f64, in_video: Option<f64>) -> Result<()> {
+        let at = in_video.unwrap_or((at + self.offset).max(0.0));
+        self.marks.push(at);
+        writeln!(self.backup, "{MARK}{at:.2}").context("Cannot write the transcript backup")
     }
 
     pub fn end(&self) -> f64 {
@@ -212,6 +224,63 @@ impl Session {
     }
 }
 
+/// The folder for what belongs to a known video.
+fn folder_of(video: &Video) -> String {
+    if video.author.is_empty() { "Other videos".to_owned() } else { file_name(&video.author) }
+}
+
+/// Changes the title if there are files with this name already, because phones and call apps reuse
+/// names like "recording", and one must never replace another.
+pub fn unique(root: &Path, video: Video) -> Video {
+    // Room for the number, because long names are cut.
+    let stem: String = video.title.chars().take(90).collect();
+    let folder = folder_of(&video);
+    let taken = |title: &str| {
+        let name = file_name(title);
+        let transcript = root.join(TRANSCRIPTS).join(&folder).join(format!("{name}.txt"));
+        let there = |ending| root.join(&folder).join(format!("{name}.{ending}")).exists();
+        there("md") || there("mp4") || transcript.exists()
+    };
+    let mut titles = (2..).map(|n| format!("{stem} ({n})"));
+    let title = Some(stem.clone()).filter(|t| !taken(t));
+    let title = title.or_else(|| titles.find(|t| !taken(t))).unwrap_or(stem);
+    Video { title, ..video }
+}
+
+/// A title for people. Recordings without one are filed as "2026-12-28_09-30_lecture".
+pub fn title_of(stem: &str) -> String {
+    let dated = || {
+        let (stamp, word) = stem.split_at_checked(16)?;
+        let time = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M").ok()?;
+        let word = word.strip_prefix('_')?.replace('_', " ");
+        let mut letters = word.chars();
+        let first = letters.next()?.to_uppercase();
+        Some(format!("{first}{} — {}", letters.as_str(), time.format("%Y-%m-%d %H:%M")))
+    };
+    dated().unwrap_or_else(|| stem.to_owned())
+}
+
+/// When a file was last written.
+pub fn written(path: &Path) -> DateTime<Local> {
+    path.metadata().and_then(|m| m.modified()).map_or_else(|_| Local::now(), DateTime::from)
+}
+
+/// Where a recorded video goes when there is no note to go with it.
+pub fn video_place(
+    root: &Path,
+    video: Option<&Video>,
+    style: Style,
+    started: DateTime<Local>,
+) -> PathBuf {
+    let (folder, word) = place(style);
+    let untitled = || Video {
+        title: format!("{}_{word}", started.format("%Y-%m-%d_%H-%M")),
+        author: folder.to_owned(),
+    };
+    let video = unique(root, video.cloned().unwrap_or_else(untitled));
+    root.join(folder_of(&video)).join(format!("{}.mp4", file_name(&video.title)))
+}
+
 /// Adds a segment in time order. Hearing a part of the video again replaces the earlier text.
 fn insert(segments: &mut Vec<Segment>, new: Segment) {
     segments.retain(|old| {
@@ -251,6 +320,7 @@ pub struct Transcript {
     pub video: Option<Video>,
     pub style: Style,
     pub segments: Vec<Segment>,
+    pub marks: Vec<f64>,
 }
 
 /// Reads a backup file, to continue a video or to rebuild notes.
@@ -274,7 +344,8 @@ pub fn read_transcript(path: &Path) -> Result<Transcript> {
         insert(&mut segments, segment);
     }
     ensure!(!segments.is_empty(), "The transcript is empty");
-    Ok(Transcript { started, video, style, segments })
+    let marks = text.lines().filter_map(|l| l.strip_prefix(MARK)?.parse().ok()).collect();
+    Ok(Transcript { started, video, style, segments, marks })
 }
 
 fn parse_segment(line: &str) -> Option<Segment> {
@@ -346,6 +417,15 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("lecturenexus-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn dated_names_become_titles() {
+        assert_eq!(title_of("2026-12-28_09-30_lecture"), "Lecture — 2026-12-28 09:30");
+        assert_eq!(title_of("2026-12-28_09-30_meeting (2)"), "Meeting (2) — 2026-12-28 09:30");
+        for own in ["Trees", "2026-12-28_09-30", "2026-12-28_09-30_", "ééééééééé notes", ""] {
+            assert_eq!(title_of(own), own);
+        }
     }
 
     #[test]

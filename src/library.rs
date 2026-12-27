@@ -29,6 +29,12 @@ pub struct Entry {
     pub definitions: Vec<u64>,
     /// Time of the last transcript line, in seconds.
     pub length: u64,
+    /// The path of the video that goes with it, or nothing.
+    pub video: String,
+    /// The size of that video.
+    pub bytes: u64,
+    /// Whether there is a note. A video can be without one.
+    pub note: bool,
     /// Written by a language model, not only picked from the transcript.
     pub exam: bool,
     pub edited: bool,
@@ -49,10 +55,11 @@ pub fn list(root: &Path, query: &str) -> Vec<Entry> {
                 }
                 continue;
             }
-            if path.extension().is_none_or(|e| e != "md") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let text = match path.extension().and_then(|e| e.to_str()) {
+                Some("md") => std::fs::read_to_string(&path).unwrap_or_default(),
+                Some("mp4") if !path.with_extension("md").exists() => String::new(),
+                _ => continue,
+            };
             let entry = describe(root, &path, &text);
             let haystack = format!("{} {}", entry.path, text).to_lowercase();
             if words.iter().all(|w| haystack.contains(w)) {
@@ -66,6 +73,7 @@ pub fn list(root: &Path, query: &str) -> Vec<Entry> {
 
 fn describe(root: &Path, path: &Path, text: &str) -> Entry {
     let relative = path.strip_prefix(root).unwrap_or(path);
+    let video = video_of(path);
     let modified = path.metadata().and_then(|m| m.modified()).ok();
     let modified = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let section = |heading: &'static str| {
@@ -80,13 +88,13 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
         Some(rest.split(['|', '\n']).next()?.trim().to_owned())
     };
     Entry {
-        path: relative.to_string_lossy().replace('\\', "/"),
+        path: slashes(relative),
         title: text
             .lines()
             .find_map(|l| l.strip_prefix("# "))
             .map(|t| t.replace("&lt;", "<"))
-            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
-        folder: relative.parent().unwrap_or(relative).to_string_lossy().replace('\\', "/"),
+            .unwrap_or_else(|| session::title_of(&path.file_stem().unwrap_or_default().to_string_lossy())),
+        folder: slashes(relative.parent().unwrap_or(relative)),
         modified: modified.unwrap_or_default().as_secs(),
         duration: field("**Duration:**").unwrap_or_default(),
         terms: section("Key Concepts")
@@ -95,9 +103,54 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
             .collect(),
         callouts: [times("Callouts"), times("Decisions"), times("Action Items")].concat(),
         definitions: times("Definitions"),
+        bytes: video.as_ref().and_then(|v| v.metadata().ok()).map_or(0, |m| m.len()),
+        video: video.map_or(String::new(), |v| slashes(v.strip_prefix(root).unwrap_or(&v))),
+        note: !is_video(path),
         exam: study::is_written_by_model(text),
-        edited: is_edited(root, path),
+        edited: !is_video(path) && is_edited(root, path),
         length: text.lines().filter_map(line_time).max().unwrap_or(0),
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+pub fn is_video(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "mp4")
+}
+
+/// The video that a note belongs to. Newer versions of a note share it.
+pub fn video_of(note: &Path) -> Option<PathBuf> {
+    let stem = note.file_stem()?.to_string_lossy();
+    let first = stem.split(" (updated").next()?;
+    [note.with_extension("mp4"), note.with_file_name(format!("{first}.mp4"))]
+        .into_iter()
+        .find(|v| v.is_file())
+}
+
+/// Moves a finished video to its place.
+pub fn keep_video(film: &Path, place: &Path) -> Result<()> {
+    std::fs::create_dir_all(place.parent().unwrap_or(place))?;
+    ensure!(!place.exists(), "There is already a video at {}", place.display());
+    std::fs::rename(film, place)
+        .with_context(|| format!("It is still at {}", film.display()))
+}
+
+/// Videos that a crash or a power cut left behind get a place in the library.
+pub fn rescue(root: &Path, unfinished: &str) {
+    for item in std::fs::read_dir(root.join(TRANSCRIPTS)).into_iter().flatten().flatten() {
+        let path = item.path();
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !is_video(&path) || !name.starts_with(unfinished) {
+            continue;
+        }
+        let place = session::video_place(root, None, Style::Summary, session::written(&path));
+        match keep_video(&path, &place) {
+            Ok(()) => tracing::info!("Found an unfinished video, now {}", place.display()),
+            // Another copy of the app may be recording it.
+            Err(e) => tracing::warn!("Cannot rescue {}: {e:#}", path.display()),
+        }
     }
 }
 
@@ -113,8 +166,8 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
     ensure!(
         path.components().all(|c| matches!(c, Component::Normal(_)))
-            && path.extension().is_some_and(|e| e == "md"),
-        "Not a notes file: {relative}"
+            && path.extension().is_some_and(|e| e == "md" || e == "mp4"),
+        "Not a note or video: {relative}"
     );
     Ok(root.join(path))
 }
@@ -185,6 +238,7 @@ fn header(transcript: &Transcript) -> exporter::Header<'_> {
         duration: transcript.segments.iter().fold(0.0, |end, s| s.end.max(end)),
         model: "",
         skipped: 0.0,
+        marks: &transcript.marks,
     }
 }
 
@@ -242,16 +296,71 @@ pub fn ask(cfg: &Config, writer: &Writer, note: &Path, question: &str) -> Result
     study::answer(writer, &about(&transcript), &lines, question)
 }
 
-/// A note in another form: "srt" for subtitles, "cards" for a table that Anki and other flashcard
+/// The text of a note, and what a model should know of its recording. A note without a transcript
+/// has only the text.
+fn material(cfg: &Config, note: &Path) -> Result<(String, String, Vec<session::Segment>)> {
+    let text = std::fs::read_to_string(note).context("Cannot open this note")?;
+    let transcript = transcript_of(&cfg.output_dir, note).and_then(|t| session::read_transcript(&t));
+    Ok(match transcript {
+        Ok(t) => (text, about(&t), NoteEngine::new(cfg)?.build(&t.segments).transcript),
+        Err(_) => (text, String::new(), Vec::new()),
+    })
+}
+
+/// Has something else made from a note: a cheat sheet, an email, a translation.
+pub fn rework(cfg: &Config, writer: &Writer, note: &Path, tool: &str, wish: &str) -> Result<serde_json::Value> {
+    let (notes, about, transcript) = material(cfg, note)?;
+    let (text, model) = match tool {
+        "translate" => study::translate(writer, &notes, wish)?,
+        _ => study::rework(writer, &about, &notes, &transcript, tool, wish)?,
+    };
+    Ok(serde_json::json!({ "text": text, "model": model }))
+}
+
+pub fn quiz(cfg: &Config, writer: &Writer, note: &Path) -> Result<serde_json::Value> {
+    let (notes, about, transcript) = material(cfg, note)?;
+    let (questions, model) = study::quiz(writer, &about, &notes, &transcript)?;
+    Ok(serde_json::json!({ "questions": questions, "model": model }))
+}
+
+/// Answers a question from all notes.
+pub fn ask_all(cfg: &Config, writer: &Writer, question: &str) -> Result<serde_json::Value> {
+    let root = &cfg.output_dir;
+    let notes: Vec<_> = list(root, "")
+        .into_iter()
+        .filter(|e| e.note)
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(root.join(&e.path)).ok()?;
+            Some((e.path, e.title, text))
+        })
+        .collect();
+    ensure!(!notes.is_empty(), "There are no notes yet");
+    study::answer_from_all(writer, &notes, question)
+}
+
+/// Adds a text as a note of its own, in the folder of another one. Returns its place.
+pub fn add(beside: &Path, title: &str, text: &str) -> Result<PathBuf> {
+    ensure!(!text.trim().is_empty(), "There is nothing to save");
+    let stem = session::file_name(title);
+    let names = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem} ({n})")));
+    let mut places = names.map(|name| beside.with_file_name(format!("{name}.md")));
+    let place = places.find(|p| !p.exists()).context("No free name")?;
+    let has_title = text.trim_start().starts_with("# ");
+    let title = if has_title { String::new() } else { format!("# {}\n\n", exporter::one_line(title)) };
+    exporter::save(&place, &format!("{title}{}\n", text.trim()))?;
+    Ok(place)
+}
+
+/// A note in another form: "vtt" and "srt" for subtitles, "cards" for a table that Anki and other flashcard
 /// apps can import. "md" is the note as it is.
 pub fn export(root: &Path, note: &Path, form: &str) -> Result<String> {
     let markdown = std::fs::read_to_string(note).context("Cannot open this note")?;
     match form {
         "md" => Ok(markdown),
-        "srt" => {
+        "srt" | "vtt" => {
             let transcript = session::read_transcript(&transcript_of(root, note)?)
                 .context("This note has no transcript to make subtitles from")?;
-            Ok(subtitles(&transcript.segments))
+            Ok(subtitles(&transcript.segments, form == "vtt"))
         }
         "cards" => {
             let cards = cards(&markdown);
@@ -266,13 +375,15 @@ pub fn export(root: &Path, note: &Path, form: &str) -> Result<String> {
     }
 }
 
-fn subtitles(segments: &[session::Segment]) -> String {
+/// Web players read the same with a first line, and points in the times.
+fn subtitles(segments: &[session::Segment], web: bool) -> String {
+    let point = if web { '.' } else { ',' };
     let time = |seconds: f64| {
         let ms = (seconds.max(0.0) * 1000.0).round() as u64;
         let (s, ms) = (ms / 1000, ms % 1000);
-        format!("{:02}:{:02}:{:02},{ms:03}", s / 3600, s / 60 % 60, s % 60)
+        format!("{:02}:{:02}:{:02}{point}{ms:03}", s / 3600, s / 60 % 60, s % 60)
     };
-    let mut srt = String::new();
+    let mut srt = if web { "WEBVTT\n\n".to_owned() } else { String::new() };
     for (n, s) in segments.iter().enumerate() {
         srt += &format!("{}\n{} --> {}\n{}\n\n", n + 1, time(s.start), time(s.end), s.text);
     }
@@ -323,8 +434,20 @@ pub fn relocate(root: &Path, note: &Path, folder: &str, name: &str) -> Result<Pa
     let folder: PathBuf =
         folder.split(['/', '\\']).filter(|f| !f.trim().is_empty()).map(session::file_name).collect();
     let target = root.join(folder).join(format!("{}.md", session::file_name(name)));
+    // Its video goes along, unless that belongs to an earlier version of the note.
+    let video = Some(note.with_extension("mp4")).filter(|v| v.is_file());
+    let target_video = target.with_extension("mp4");
     let same_file = target.to_string_lossy().to_lowercase() == note.to_string_lossy().to_lowercase();
-    if target.exists() && !same_file {
+    let taken = target.exists() || (video.is_some() && target_video.exists());
+    if is_video(note) {
+        let same_file = target_video.to_string_lossy().to_lowercase() == note.to_string_lossy().to_lowercase();
+        ensure!(same_file || !taken, "There is already something with this name in that folder");
+        std::fs::create_dir_all(target.parent().unwrap_or(root))?;
+        std::fs::rename(note, &target_video)?;
+        let _ = std::fs::remove_dir(note.parent().unwrap_or(root));
+        return Ok(target_video);
+    }
+    if taken && !same_file {
         bail!("There is already a note with this name in that folder");
     }
     let text = std::fs::read_to_string(note).context("Cannot open this note")?;
@@ -334,6 +457,9 @@ pub fn relocate(root: &Path, note: &Path, folder: &str, name: &str) -> Result<Pa
     std::fs::create_dir_all(new_twin.parent().unwrap_or(root))?;
     if old_transcript.exists() && !new_transcript.exists() {
         std::fs::copy(&old_transcript, &new_transcript)?;
+    }
+    if let Some(video) = video {
+        std::fs::rename(video, &target_video).context("The video is in use, close other players first")?;
     }
     std::fs::rename(note, &target)?;
     // The title is part of the text, in the twin too, so that a rename is not taken for an edit.
@@ -354,15 +480,23 @@ pub fn relocate(root: &Path, note: &Path, folder: &str, name: &str) -> Result<Pa
     Ok(target)
 }
 
-/// Moves a note, its twin and its transcript to the Recycle Bin.
+/// Moves a note with its video, its twin and its transcript to the Recycle Bin, or a video alone.
 pub fn recycle(root: &Path, note: &Path) -> Result<()> {
-    ensure!(note.is_file(), "This note is gone already");
-    let mut files = vec![note.to_owned(), twin(root, note)?];
+    ensure!(note.is_file(), "This is gone already");
+    let mut files = vec![note.to_owned(), twin(root, note)?, note.with_extension("mp4")];
+    if is_video(note) {
+        files.truncate(1);
+        return recycle_files(root, note, &files);
+    }
     // An "(updated)" note shares its transcript with the first one.
     let transcript = transcript_of(root, note)?;
     if !note.file_stem().is_some_and(|s| s.to_string_lossy().contains(" (updated")) {
         files.push(transcript);
     }
+    recycle_files(root, note, &files)
+}
+
+fn recycle_files(root: &Path, note: &Path, files: &[PathBuf]) -> Result<()> {
     let mut list: Vec<u16> = Vec::new();
     for file in files.iter().filter(|f| f.exists()) {
         list.extend(file.display().to_string().replace('/', "\\").encode_utf16());
@@ -375,14 +509,16 @@ pub fn recycle(root: &Path, note: &Path) -> Result<()> {
         wFunc: FO_DELETE,
         pFrom: list.as_ptr(),
         pTo: std::ptr::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        // Windows asks first about files that are too large for the Recycle Bin.
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI)
+            as u16,
         fAnyOperationsAborted: 0,
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
     };
     // SAFETY: `list` is a double-NUL-terminated list of paths that outlives the call.
     let code = unsafe { SHFileOperationW(&mut operation) };
-    ensure!(code == 0 && !note.exists(), "Windows could not move the note to the Recycle Bin");
+    ensure!(code == 0 && !note.exists(), "Windows could not move it to the Recycle Bin");
     let _ = std::fs::remove_dir(note.parent().unwrap_or(root));
     Ok(())
 }
@@ -426,7 +562,7 @@ mod tests {
         let expected = [("Heap", "a \"tree\" with n nodes"), ("What is <T>?", "A type.")];
         assert_eq!(cards(note), expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
         let line = session::Segment { start: 3661.5, end: 3663.0, text: "hi".into() };
-        assert_eq!(subtitles(&[line]), "1\n01:01:01,500 --> 01:01:03,000\nhi\n\n");
+        assert_eq!(subtitles(&[line], false), "1\n01:01:01,500 --> 01:01:03,000\nhi\n\n");
         assert_eq!(line_time("- [x] `[01:05]` done"), Some(65));
     }
 

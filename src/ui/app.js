@@ -26,6 +26,7 @@ const handlers = {
     else caller?.reject(new Error(error));
   },
   live: ({ live }) => showLive(live),
+  marked: showMarked,
   begin: ({ silent }) => beginLecture(silent),
   lines: ({ lines }) => addLines(lines),
   levels: ({ values, total }) => voice.add(values, total),
@@ -42,6 +43,14 @@ const handlers = {
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
+
+/** A button that is off while its work goes on. */
+function button(label, work, props = {}) {
+  const b = make("button", { type: "button", ...props }, label);
+  b.onclick = () => busyButton(b, async () => work(b));
+  return b;
+}
+const sizeOf = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
 /** Text always goes in as text, never as HTML: titles and speech come from outside. */
 function make(tag, props = {}, ...children) {
@@ -402,7 +411,12 @@ const IDLE = {
   meeting: ["Join your meeting, then press start", "Decisions and to-dos are written down for you."],
   summary: ["Play anything, then press start", "Podcasts, interviews and videos become a summary."],
 };
-let live = { phase: "idle", busy: false, elapsed: 0, video: null, problem: null };
+/** What a session does when it makes more than notes. */
+const WITH_VIDEO = {
+  both: "It records the picture with its sound, and writes the notes too.",
+  video: "It records the picture with its sound, and nothing else.",
+};
+let live = { phase: "idle", busy: false, elapsed: 0, video: null, problem: null, make: "notes", bytes: 0, microphone: null };
 let liveAt = 0;
 let counts = {};
 const NEWEST = 300;
@@ -414,6 +428,90 @@ $("#save").onclick = (e) => {
   act("save");
 };
 $("#finish").onclick = () => act("finish");
+$("#mark-moment").onclick = () => act("mark");
+$("#microphone").onclick = () => act("microphone");
+
+/** A star on the voice line and among the lines, which works for the shortcut too. */
+let unmark;
+function showMarked() {
+  voice.drop("alert");
+  $("#mark-moment").textContent = "Marked";
+  clearTimeout(unmark);
+  unmark = setTimeout(() => ($("#mark-moment").textContent = "Mark this moment"), 1200);
+  const list = $("#lines");
+  const at = clock(live.elapsed + (live.phase === "recording" ? (performance.now() - liveAt) / 1000 : 0));
+  list.append(make("li", { className: "line starred" }, make("time", {}, at), make("p", {}, "You marked this moment")));
+  list.lastChild.scrollIntoView({ block: "nearest", behavior: calm.matches ? "instant" : "smooth" });
+}
+
+// ---------- What the video shows ----------
+
+/** What this session makes, or the next one if none is running. */
+const makeNow = () => (live.phase === "idle" ? settings?.config.make ?? "notes" : live.make);
+const pictureOf = (id) => `/picture/${id}?${Date.now()}`;
+let target = { id: "screen-0", name: "Whole screen" };
+
+/** Keeps the small picture up to date, while somebody can see it. */
+function showShot() {
+  const filming = makeNow() !== "notes";
+  $("#shot").hidden = !filming;
+  document.body.dataset.make = makeNow();
+  if (!filming || outOfSight()) return;
+  $("#shot-picture").src = pictureOf(target.id);
+}
+$("#shot-picture").onload = () => $("#shot").classList.remove("empty");
+$("#shot-picture").onerror = () => $("#shot").classList.add("empty");
+setInterval(() => makeNow() !== "notes" && !$("#shot").classList.contains("empty") && live.phase !== "paused" && !$("#targets").open && showShot(), 2500);
+
+async function loadTargets() {
+  const { all, chosen } = await ask("targets");
+  target = all.find((t) => t.id === chosen) ?? target;
+  $("#shot-name").textContent = target.name;
+  return all;
+}
+
+$("#choose").onclick = (e) => busyButton(e.target, async () => {
+  const all = await loadTargets();
+  $("#target-list").replaceChildren(...all.map(({ id, name }) => {
+    const picture = make("img", { alt: "", src: pictureOf(id) });
+    picture.onerror = () => picture.classList.add("empty");
+    const choice = make("button", { type: "button", className: "target", "aria-pressed": id === target.id }, picture, make("span", {}, name));
+    choice.onclick = async () => {
+      await ask("choose", { id }).catch(fail);
+      $("#targets").close();
+      await loadTargets().catch(fail);
+      showShot();
+    };
+    return choice;
+  }));
+  $("#targets").showModal();
+  move($("#targets"), [{ opacity: 0, transform: "translateY(16px)" }, { opacity: 1, transform: "none" }], 240, { fill: "none" });
+});
+// A click beside it closes it, like a menu.
+$("#targets").onclick = (e) => e.target === e.currentTarget && e.currentTarget.close();
+
+// ---------- Questions while it is still going on ----------
+
+async function askLive(question, title = question) {
+  const reply = make("p", { className: "quiet studying" }, "Reading what was said so far");
+  $("#live-answers").prepend(make("div", {}, make("h3", {}, title), reply));
+  try {
+    const { answer } = await ask("askLive", { question });
+    reply.className = "";
+    reply.textContent = answer;
+  } catch (error) {
+    reply.className = "taken";
+    reply.textContent = error.message;
+  }
+}
+$("#catch-up").onsubmit = (e) => {
+  e.preventDefault();
+  const question = $("#live-question").value.trim();
+  if (!question) return;
+  $("#live-question").value = "";
+  busyButton($("#catch-up button"), () => askLive(question));
+};
+$("#missed").onclick = (e) => busyButton(e.target, () => askLive("What was said in the last ten minutes? Start with what matters most.", "What did I miss?"));
 
 function showLive(next) {
   const before = live;
@@ -423,12 +521,26 @@ function showLive(next) {
   const active = live.phase !== "idle";
   const writing = !active && live.busy && $("#lines").childElementCount + before.elapsed > 0 && live.elapsed > 0;
   $("#record-title").textContent = live.video && (active || writing) ? live.video.title
-    : active ? "Listening" : writing ? "Writing your notes" : IDLE[kindNow()][0];
+    : active ? (live.make === "video" ? "Recording the video" : "Listening") : writing ? "Writing your notes" : IDLE[kindNow()][0];
   $("#record-sub").textContent = writing && live.video ? "Writing your notes"
     : active && live.video ? live.video.author || "Notes are filed under this video"
+    : active && live.make === "video" ? "It is filed in the library when you finish"
     : active ? (kindNow() === "meeting" ? "Filed under Meetings" : "No video title yet, so this is filed by date")
     : writing ? "The last words are still being written down"
-    : IDLE[kindNow()][1];
+    : WITH_VIDEO[makeNow()] ?? IDLE[kindNow()][1];
+  const notes = live.make !== "video";
+  $("#save").hidden = $("#mark-moment").hidden = $(".legend").hidden = !notes;
+  $("#waiting").textContent = notes
+    ? "The first lines appear after about 20 seconds of speech. You can close this window, recording goes on in the tray."
+    : "You can close this window, recording goes on in the tray.";
+  $("#microphone").hidden = live.microphone === null;
+  $("#microphone").textContent = live.microphone ? "Turn microphone off" : "Turn microphone on";
+  $("#catch-up").hidden = !notes || !canStudy() || !$("#lines .line");
+  $("#choose").hidden = active;
+  $("#shot-name").textContent = active && live.bytes ? `${target.name}, ${sizeOf(live.bytes)} so far` : target.name;
+  // The window that was recorded may be gone.
+  if (!active && before.phase !== "idle" && live.make !== "notes") loadTargets().then(showShot, fail);
+  else if (active !== (before.phase !== "idle") || document.body.dataset.make !== makeNow()) showShot();
   $("#pause").textContent = live.phase === "paused" ? "Resume" : "Pause";
   if (live.phase === "paused" && before.phase === "recording") voice.relax();
   if (!live.busy) $("#save").textContent = "Save now";
@@ -476,6 +588,7 @@ setInterval(() => live.phase === "recording" && !document.hidden && tick(), 500)
 /** A new note. The voice line runs on when only the video changed. */
 function beginLecture(silent) {
   $("#lines").replaceChildren();
+  $("#live-answers").replaceChildren();
   if (silent) voice.clear();
   counts = { alert: 0, definition: 0, formula: 0 };
   $$(".legend b").forEach((b) => (b.textContent = "0"));
@@ -485,6 +598,7 @@ function beginLecture(silent) {
 function addLines(lines) {
   if (!lines.length) return;
   $("#waiting").hidden = true;
+  $("#catch-up").hidden = !canStudy() || live.phase === "idle";
   const list = $("#lines");
   // Many at once means the window was just opened, so there is nothing to act out.
   const animate = !calm.matches && lines.length < 12 && !outOfSight();
@@ -542,8 +656,9 @@ async function lectureSaved({ path, finished }) {
   loadRecent();
   if (!finished) return;
   $("#saved-study").textContent = "";
-  $("#saved-title").textContent = path.split("/").at(-1).replace(/\.md$/, "");
+  $("#saved-title").textContent = path.split("/").at(-1).replace(/\.(md|mp4)$/, "");
   $("#saved-open").href = noteLink(path);
+  $("#saved-open").textContent = path.endsWith(".mp4") ? "Watch it" : "Open the notes";
   if (live.phase !== "idle") return;
   // The page is wiped for the next recording.
   const old = $$("#lines .line");
@@ -558,6 +673,7 @@ async function lectureSaved({ path, finished }) {
   }
   seen.forEach((line) => line.remove());
   $("#saved").hidden = live.phase !== "idle";
+  $("#saved").scrollIntoView({ block: "nearest", behavior: calm.matches ? "instant" : "smooth" });
 }
 
 // ---------- Notes ----------
@@ -578,11 +694,13 @@ function track(note, tickOf) {
 
 function noteItem(note) {
   const date = new Date(note.modified * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const facts = [note.duration, note.bytes && sizeOf(note.bytes)].filter(Boolean).join(", ");
+  const film = note.video ? [drawing("film", "0 0 18 18", "M5 3 L15 9 L5 15 Z")] : [];
   const link = make("a", { className: "note", href: noteLink(note.path), data: { path: note.path } },
-    make("span", { className: "note-title" }, note.title),
-    track(note, () => make("i")),
-    make("span", { className: "note-meta" }, make("span", {}, note.duration), make("span", {}, date)));
-  $(".track", link).setAttribute("aria-hidden", "true");
+    make("span", { className: "note-title" }, ...film, note.title, make("span", { className: "sr" }, note.video ? ", with video" : "")),
+    ...(note.note ? [track(note, () => make("i"))] : []),
+    make("span", { className: "note-meta" }, make("span", {}, facts), make("span", {}, date)));
+  $(".track", link)?.setAttribute("aria-hidden", "true");
   return make("li", {}, link);
 }
 
@@ -614,7 +732,7 @@ async function showLibrary() {
   if (!library.length) {
     box.replaceChildren(query
       ? make("p", { className: "empty" }, `Nothing mentions "${query}".`)
-      : make("div", { className: "empty" }, make("p", {}, "Your lectures will be filed here, in a folder for each channel."), make("a", { className: "button", href: "#record" }, "Record the first one")));
+      : make("div", { className: "empty" }, make("p", {}, "Your notes and videos will be filed here, in a folder for each channel."), make("a", { className: "button", href: "#record" }, "Record the first one")));
     return;
   }
   box.replaceChildren(make("ul", {}, folderItem(tree(library), Boolean(query))));
@@ -711,8 +829,7 @@ async function openNote(path, { quiet = false } = {}) {
   const reader = $("#reader");
   if (!path) {
     note = null;
-    reader.replaceChildren(make("p", { className: "empty" }, "Choose a lecture to read or edit its notes."));
-    return;
+    return showAskAll();
   }
   let found;
   try {
@@ -730,8 +847,11 @@ async function openNote(path, { quiet = false } = {}) {
   const forward = order.indexOf(path) >= order.indexOf(openNote.shown) ? 1 : -1;
   openNote.shown = path;
   const before = { top: reader.scrollTop, open: $(".transcript", reader)?.open };
+  const playing = $("video", reader);
   reader.classList.toggle("still", quiet);
   reader.replaceChildren(...renderNote(path, note), turnPage(path));
+  // A changed line must not stop the video.
+  if (quiet && playing) $("video", reader)?.replaceWith(playing);
   if (quiet && before.open) $(".transcript", reader)?.setAttribute("open", "");
   reader.scrollTop = quiet ? before.top : 0;
   if (!quiet) move(reader, [{ opacity: 0, transform: `translateX(${forward * 28}px)` }, { opacity: 1, transform: "none" }], 260, { fill: "none" });
@@ -900,6 +1020,7 @@ function panel(name, ...children) {
   open?.remove();
   if (open?.dataset.name === name) return null;
   const form = make("form", { className: "panel", data: { name } }, ...children);
+  form.onsubmit = (e) => e.preventDefault();
   $("#reader header").append(form);
   $("input", form)?.focus({ preventScroll: true });
   form.scrollIntoView({ block: "nearest", behavior: calm.matches ? "instant" : "smooth" });
@@ -963,8 +1084,17 @@ function askPanel() {
   };
 }
 
+/** Plays the video from there, if this note has one. */
+function playFrom(seconds) {
+  const video = $("#reader video");
+  if (!video) return;
+  video.currentTime = seconds;
+  video.play().catch(() => {});
+}
+
 /** Opens the transcript at the last line that starts by then. */
 function showInTranscript(seconds) {
+  playFrom(seconds);
   const transcript = $("#reader .transcript");
   if (!transcript) return;
   transcript.open = true;
@@ -1005,6 +1135,7 @@ function exportPanel() {
 async function copyFormatted() {
   const page = $("#reader").cloneNode(true);
   $$(".buttons, .panel, .track, .turn, .transcript, .mark, .edit-tools, svg", page).forEach((n) => n.remove());
+  $$(".player", page).forEach((p) => p.remove());
   $$("details", page).forEach((d) => d.replaceWith(...[...d.children].map((c) => make(c.tagName === "SUMMARY" ? "h4" : "p", {}, c.textContent))));
   $$("time", page).forEach((t) => t.replaceWith(`${t.textContent} `));
   $$("input", page).forEach((i) => i.replaceWith(i.checked ? "Done: " : ""));
@@ -1032,7 +1163,7 @@ function showStudying(path, percent = 0) {
     b.classList.toggle("studying", here);
     b.textContent = here ? `Writing${share}` : b.dataset.label;
   }
-  const left = library.filter((n) => !n.exam && !n.edited).length;
+  const left = library.filter((n) => n.note && !n.exam && !n.edited).length;
   $("#study-all").hidden = !studyingAll && (left < 2 || !canStudy());
   $("#study-all").textContent = studyingAll ? `Stop, ${left} left` : "AI notes for all";
 }
@@ -1070,7 +1201,7 @@ $("#study-all").onclick = async () => {
   if (!studyingAll) return;
   try {
     while (studyingAll) {
-      const next = library.find((n) => !n.exam && !n.edited);
+      const next = library.find((n) => n.note && !n.exam && !n.edited);
       if (!next) break;
       await ask("studyNote", { path: next.path });
       await showLibrary();
@@ -1082,6 +1213,231 @@ $("#study-all").onclick = async () => {
     showStudying(null);
   }
 };
+
+/** Markdown that a model or the user wrote freely, as nodes. */
+function prose(text) {
+  const inline = (s) => s.replaceAll("&lt;", "<").split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((part) =>
+    part[0] === "`" ? make("code", {}, part.slice(1, -1)) : part.startsWith("**") ? make("strong", {}, part.slice(2, -2)) : part);
+  const out = [];
+  let open = null;
+  for (const raw of text.split("\n")) {
+    const row = raw.trim();
+    const heading = /^(#{1,6}) (.*)$/.exec(row);
+    const item = /^(?:([-*+])|\d+[.)]) (.*)$/.exec(row);
+    const cells = /^\|(.*)\|$/.exec(row);
+    if (!row || /^([-*_])\1{2,}$/.test(row)) open = null;
+    else if (heading) {
+      open = null;
+      out.push(make(heading[1].length < 3 ? "h2" : "h3", {}, ...inline(heading[2])));
+    } else if (item) {
+      const tag = item[1] ? "UL" : "OL";
+      if (open?.tagName !== tag) out.push((open = make(tag, { className: item[1] ? "points" : "steps" })));
+      // Boxes to tick make no sense in a text that is not saved.
+      open.append(make("li", { className: /^\s{2,}/.test(raw) ? "inner" : "" }, ...inline(item[2].replace(/^\[[ xX]\] /, ""))));
+    } else if (cells) {
+      if (/^[\s:|-]+$/.test(cells[1])) continue;
+      const first = open?.tagName !== "TABLE";
+      if (first) out.push((open = make("table")));
+      open.append(make("tr", {}, ...cells[1].split("|").map((c) => make(first ? "th" : "td", {}, ...inline(c.trim())))));
+    } else if (open?.tagName === "P") open.append(" ", ...inline(row.replace(/^> /, "")));
+    else out.push((open = make("p", {}, ...inline(row.replace(/^> /, "")))));
+  }
+  return out;
+}
+
+const LANGUAGES = ["Hindi", "Hinglish", "English", "Bengali", "Tamil", "Telugu", "Marathi", "Gujarati", "Kannada", "Malayalam", "Punjabi", "Urdu", "Spanish", "French", "German", "Portuguese", "Arabic", "Chinese", "Japanese"];
+
+/** Everything a model can make from a note. */
+function toolsPanel() {
+  const { path } = note;
+  const result = make("div", { className: "answers result", "aria-live": "polite" });
+  const title = $("#reader h1").textContent;
+
+  const wait = (what) => result.replaceChildren(make("p", { className: "quiet studying" }, what));
+  const run = async (label, tool, wish = "") => {
+    if (!canStudy()) return (location.hash = "#ai");
+    wait(`Writing: ${label}`);
+    try {
+      const { text } = await ask("rework", { path, tool, wish });
+      const saved = button("Save to the library", async (b) => {
+        const to = await ask("addNote", { path, title: `${title}: ${label}`, text });
+        b.replaceWith(make("a", { className: "button", href: noteLink(to) }, "Open the saved text"));
+        showLibrary();
+      });
+      const copy = button("Copy", async (b) => {
+        await navigator.clipboard.writeText(text);
+        b.textContent = "Copied";
+      });
+      result.replaceChildren(make("div", {}, make("div", { className: "prose" }, ...prose(text)), make("div", { className: "buttons small" }, copy, saved)));
+    } catch (error) {
+      result.replaceChildren(make("p", { className: "taken" }, error.message));
+    }
+  };
+  const language = select(Object.fromEntries(LANGUAGES.map((l) => [l, l])), "Hindi");
+  const wish = make("input", { placeholder: "Compare the two methods in a table", "aria-label": "What else to write" });
+  const own = button("Write it", () => wish.value.trim() ? run("own text", "own", wish.value) : wish.focus());
+  const form = panel("tools",
+    make("div", { className: "buttons" },
+      button("Quiz me", async () => {
+        if (!canStudy()) return (location.hash = "#ai");
+        wait("Thinking of questions");
+        try {
+          playQuiz(result, (await ask("quiz", { path })).questions);
+        } catch (error) {
+          result.replaceChildren(make("p", { className: "taken" }, error.message));
+        }
+      }),
+      button("Explain it simply", () => run("explained simply", "simple")),
+      button("Cheat sheet", () => run("cheat sheet", "sheet")),
+      button("Follow-up email", () => run("follow-up email", "email")),
+      button("Article", () => run("article", "article"))),
+    make("div", { className: "wish" }, make("label", {}, "Translate to", language), button("Translate", () => run(language.value, "translate", language.value))),
+    make("div", { className: "wish" }, make("label", {}, "Or anything else", wish), own),
+    result);
+  if (form) form.onsubmit = (e) => {
+    e.preventDefault();
+    own.click();
+  };
+}
+
+/** One question after the other. The first try counts. */
+function playQuiz(place, questions) {
+  let at = 0;
+  let right = 0;
+  const show = () => {
+    if (at === questions.length) {
+      place.replaceChildren(make("div", {}, make("h3", {}, `${right} of ${questions.length} right`),
+        make("p", { className: "quiet" }, right === questions.length ? "You know this one." : "Read the parts you missed, then try again."),
+        make("div", { className: "buttons small" }, button("Once more", () => playQuiz(place, questions)))));
+      return;
+    }
+    const { question, options, answer, why } = questions[at];
+    const next = button(at + 1 < questions.length ? "Next question" : "See the result", () => (at++, show()), { className: "primary", hidden: true });
+    const verdict = make("p", { role: "status" });
+    // Models like to put the right one in the same place.
+    const mixed = options.map((text, n) => ({ text, n, key: Math.random() })).sort((a, b) => a.key - b.key);
+    const buttons = mixed.map(({ text, n }) => {
+      const b = make("button", { type: "button", className: "option" }, text);
+      b.onclick = () => {
+        right += n === answer;
+        buttons.forEach((other, i) => {
+          other.disabled = true;
+          if (mixed[i].n === answer) other.dataset.verdict = "right";
+        });
+        if (n !== answer) b.dataset.verdict = "wrong";
+        verdict.textContent = `${n === answer ? "Right." : `Not quite. It is: ${options[answer]}.`} ${why}`;
+        next.hidden = false;
+        next.focus();
+      };
+      return b;
+    });
+    place.replaceChildren(make("div", {}, make("h3", {}, question), make("small", {}, `Question ${at + 1} of ${questions.length}`),
+      make("div", { className: "options" }, ...buttons), verdict, next));
+  };
+  show();
+}
+
+/** What the reader shows while no note is open. */
+function showAskAll() {
+  const question = make("input", { placeholder: "When is the project due?", "aria-label": "Your question" });
+  const go = make("button", { className: "primary" }, "Ask");
+  const answers = make("div", { className: "answers", "aria-live": "polite" });
+  const form = make("form", { className: "ask-all" }, make("h1", {}, "Ask all your notes"),
+    make("p", { className: "quiet" }, "One question, answered from every lecture and meeting, with the notes it comes from. Or choose a recording to open it."),
+    make("div", { className: "pick" }, make("label", {}, question), go), answers);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const text = question.value.trim();
+    if (!canStudy()) return (location.hash = "#ai");
+    if (!text) return question.focus();
+    busyButton(go, async () => {
+      const reply = make("p", { className: "quiet studying" }, "Looking through your notes");
+      answers.prepend(make("div", {}, make("h3", {}, text), reply));
+      question.value = "";
+      try {
+        const { answer, sources } = await ask("askAll", { question: text });
+        reply.className = "";
+        reply.textContent = answer;
+        reply.after(make("div", { className: "buttons small" }, ...sources.map((s) => make("a", { className: "button", href: noteLink(s.path) }, s.title))));
+      } catch (error) {
+        reply.className = "taken";
+        reply.textContent = error.message;
+      }
+    });
+  };
+  $("#reader").replaceChildren(make("a", { className: "button back", href: "#notes" }, "All recordings"), form);
+}
+$("#ask-all").onclick = () => {
+  if (openPath) location.hash = "#notes";
+  // On a narrow window the shelf makes room for it.
+  $("#notes").toggleAttribute("data-reading", true);
+  showAskAll();
+  $("#reader input").focus();
+};
+
+/** The video of a note, with its subtitles, and what can be done with it. */
+function player(path, film) {
+  const video = make("video", { controls: true, preload: "metadata", src: `/video/${encodeURIComponent(film)}#t=0.1` });
+  if (path !== film) {
+    const track = make("track", { kind: "subtitles", label: "Subtitles", srclang: "en", src: `/subtitles/${encodeURIComponent(path)}` });
+    video.append(track);
+    // The line that is being said lights up in the transcript.
+    video.ontimeupdate = () => {
+      const lines = $$("#reader .transcript[open] .line");
+      const now = lines.findLast((l) => Number(l.dataset.at) <= video.currentTime);
+      lines.forEach((l) => l.classList.toggle("said", l === now));
+    };
+  }
+  video.onerror = () => video.isConnected && fail(new Error("This video cannot be played. Open it with another player to see more."));
+  return make("div", { className: "player" }, video);
+}
+
+function clipPanel() {
+  const { video: film } = note;
+  const video = $("#reader video");
+  const field = (label, value) => {
+    const input = make("input", { value: clock(value), required: true, pattern: "\\d+(:\\d{1,2}){0,2}", title: "Minutes and seconds, such as 12:30" });
+    return [input, make("div", { className: "wish" }, make("label", {}, label, input), button("Take it from the player", () => (input.value = clock(video.currentTime))))];
+  };
+  const [from, fromRow] = field("From", video.currentTime);
+  const [to, toRow] = field("To", Math.min(video.duration || 0, video.currentTime + 60));
+  const go = make("button", { className: "primary" }, "Save the clip");
+  const form = panel("clip", fromRow, toRow, go);
+  if (form) form.onsubmit = (e) => {
+    e.preventDefault();
+    busyButton(go, async () => {
+      if (await ask("cutVideo", { path: film, from: secondsOf(from.value), to: secondsOf(to.value) + 1 })) go.textContent = "Saved";
+    });
+  };
+}
+
+const videoButtons = (film) => make("div", { className: "buttons small" },
+  button("Save a clip", clipPanel),
+  button("Save only the sound", async (b) => {
+    if (await ask("cutVideo", { path: film, picture: false })) b.textContent = "Saved";
+  }),
+  button("Open in another player", () => ask("openNote", { path: film })));
+
+/** What is needed now and then. */
+function morePanel() {
+  const { path, video: film, notionLink } = note;
+  const tools = [button("Rewrite", rewritePanel), button("Rename or move", movePanel), button("Smaller text", () => resizeText(-1)), button("Larger text", () => resizeText(1))];
+  if (settings?.notionConnected) {
+    tools.push(button(notionLink ? "Update in Notion" : "Send to Notion", async (b) => {
+      b.textContent = "Sending";
+      try {
+        note.notionLink = await ask("notionSend", { path });
+        b.textContent = "Sent to Notion";
+      } catch (error) {
+        b.textContent = "Send to Notion";
+        throw error;
+      }
+    }));
+  }
+  if (notionLink) tools.push(button("Open in Notion", () => ask("openNotion", { path })));
+  if (film) tools.push(deleteButton("Delete only the video", film, () => openNote(path)));
+  panel("more", make("div", { className: "buttons" }, ...tools, deleteButton(film ? "Delete notes and video" : "Delete")));
+}
 
 /** Printed with the answers and without the transcript. */
 function printNote() {
@@ -1113,12 +1469,12 @@ function movePanel() {
 }
 
 /** The first press asks, the second one does it. */
-function deleteButton() {
-  const b = make("button", {}, "Delete");
+function deleteButton(label = "Delete", path = note.path, after = () => location.replace("#notes")) {
+  const b = make("button", { type: "button" }, label);
   let sure = false;
   const calmDown = () => {
     sure = false;
-    b.textContent = "Delete";
+    b.textContent = label;
   };
   b.onblur = calmDown;
   b.onclick = () => {
@@ -1128,11 +1484,16 @@ function deleteButton() {
       return;
     }
     busyButton(b, async () => {
-      const { path } = note;
+      // Windows does not delete a file that is being played.
+      const video = $("#reader video");
+      if (video) {
+        video.removeAttribute("src");
+        video.load();
+      }
       await ask("deleteNote", { path });
       localStorage.removeItem(draftKey(path));
       if (!calm.matches) await move($("#reader"), [{ clipPath: SHOWN }, { clipPath: HIDDEN_LEFT }], 320, { fill: "none" });
-      location.replace("#notes");
+      after();
       showLibrary();
     });
   };
@@ -1159,20 +1520,24 @@ function resizeText(step) {
 }
 
 /** Turns a notes file into the page. It only needs to know the Markdown that this app writes. */
-function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam notes):\*\* /.test(text) }) {
+function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam notes):\*\* /.test(text) }) {
   const plain = (s) => s.replaceAll("&lt;", "<");
   const inline = (s) => plain(s).split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((part) =>
     part[0] === "`" ? make("code", {}, part.slice(1, -1)) : part.startsWith("**") ? make("strong", {}, part.slice(2, -2)) : part);
 
   const head = make("header");
   const body = [];
+  // Only notes that this app wrote have its form.
+  const isOwn = !text || /^- \*\*(Duration|Recorded|Written by|Exam notes):\*\* /m.test(text);
+  if (!isOwn) body.push(make("div", { className: "prose" }, ...prose(text.replace(/^# .*$/m, ""))));
   const times = { callouts: [], definitions: [], length: 1 };
   let place = body;
   let list = null;
   let points = null;
   let section = "";
-  let title = path.split("/").at(-1);
-  for (const [number, raw] of text.split("\n").entries()) {
+  let title = library.find((n) => n.path === path)?.title ?? path.split("/").at(-1);
+  title = !isOwn && /^# (.*)$/m.test(text) ? plain(/^# (.*)$/m.exec(text)[1]) : title;
+  for (const [number, raw] of (isOwn ? text.split("\n") : []).entries()) {
     const row = raw.trim();
     const item = STAMPED.exec(row);
     if (!item) list = row ? null : list;
@@ -1192,7 +1557,8 @@ function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam n
       place.push(make("h2", {}, section));
     } else if (row.startsWith("### ")) {
       const [, stamp, name] = /^### \[([\d:]+)\] (.*)$/.exec(row) ?? [null, "", row.slice(4)];
-      place.push(make("h3", {}, stamp ? `${plain(name)}, from ${stamp}` : plain(name)));
+      const from = stamp && film ? button(`from ${stamp}`, () => playFrom(secondsOf(stamp)), { className: "from" }) : `from ${stamp}`;
+      place.push(make("h3", {}, ...(stamp ? [`${plain(name)}, `, from] : [plain(name)])));
     } else if (item) {
       const at = secondsOf(item[2]);
       const words = row.slice(item[0].length);
@@ -1211,6 +1577,7 @@ function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam n
         line.classList.add("task");
         line.append(box);
       }
+      if (film) $("time", line).replaceChildren(button(clock(at), () => playFrom(at), { "aria-label": `Play from ${clock(at)}` }));
       line.dataset.at = at;
       line.dataset.row = number;
       list.append(line);
@@ -1230,49 +1597,38 @@ function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam n
     }
   }
 
-  const button = (label, work) => {
-    const b = make("button", {}, label);
-    b.onclick = () => busyButton(b, async () => work(b));
-    return b;
-  };
-  const edit = make("div", { className: "buttons" },
-    make("a", { className: "button back", href: "#notes" }, "All notes"),
+  const back = make("a", { className: "button back", href: "#notes" }, "All recordings");
+  head.prepend(make("h1", {}, title));
+  if (path === film) {
+    const write = button("Make notes from this video", async (b) => {
+      b.textContent = "Listening to the video";
+      try {
+        await ask("makeNotes", { path });
+        await showLibrary();
+        if (openPath === path) location.replace(noteLink(path.replace(/\.mp4$/, ".md")));
+      } finally {
+        b.textContent = "Make notes from this video";
+      }
+    }, { className: "primary" });
+    head.append(make("div", { className: "buttons" }, back, write, button("Rename or move", movePanel),
+      button("Show in folder", () => ask("revealNote", { path })), deleteButton()));
+    return [head, player(path, film), videoButtons(film)];
+  }
+  const edit = make("div", { className: "buttons" }, back,
     studyButton(path, exam),
     button("Ask a question", askPanel),
+    button("AI tools", toolsPanel),
     button("Edit", () => openEditor()),
-    button("Rewrite", rewritePanel),
     button("Export", exportPanel),
-    button("Rename or move", movePanel),
-    deleteButton());
+    button("More", morePanel));
   if (note.undo.length) edit.append(button("Undo", undo));
-  const buttons = make("div", { className: "buttons small" },
-    button("Smaller text", () => resizeText(-1)),
-    button("Larger text", () => resizeText(1)));
-  if (settings?.notionConnected) {
-    buttons.append(button(notionLink ? "Update in Notion" : "Send to Notion", async (b) => {
-      b.textContent = "Sending";
-      try {
-        await ask("notionSend", { path });
-        b.textContent = "Update in Notion";
-        if (!$(".in-notion", buttons)) buttons.append(inNotion());
-      } catch (error) {
-        b.textContent = "Send to Notion";
-        throw error;
-      }
-    }));
-  }
-  const inNotion = () => {
-    const b = button("Open in Notion", () => ask("openNotion", { path }));
-    b.classList.add("in-notion");
-    return b;
-  };
-  if (notionLink) buttons.append(inNotion());
-  head.prepend(make("h1", {}, title));
-  head.append(edit, buttons);
+  head.append(edit);
+  const top = film ? [head, player(path, film), videoButtons(film)] : [head];
 
   const strip = track(times, (at, kind) => {
     const jump = make("button", { title: clock(at), "aria-label": `Go to ${clock(at)}` });
     jump.onclick = () => {
+      playFrom(at);
       const heading = kind === "alert" ? "alert" : "definition";
       const line = $$(`#reader .line[data-marked~="${heading}"]`).find((l) => Number(l.dataset.at) === at);
       line?.scrollIntoView({ block: "center", behavior: calm.matches ? "instant" : "smooth" });
@@ -1282,7 +1638,7 @@ function renderNote(path, { text, notionLink, exam = /\n- \*\*(Written by|Exam n
     };
     return jump;
   });
-  return times.callouts.length + times.definitions.length ? [head, strip, ...body] : [head, ...body];
+  return times.callouts.length + times.definitions.length ? [...top, strip, ...body] : [...top, ...body];
 }
 
 // ---------- Settings and connections ----------
@@ -1341,6 +1697,7 @@ function showSettings(next) {
     else showChoice(input, value);
   }
   $$("#kind input").forEach((i) => (i.checked = i.value === config.kind));
+  $$("#make input").forEach((i) => (i.checked = i.value === config.make));
   $("#consent").hidden = config.kind !== "meeting";
   document.body.dataset.kind = config.kind;
   for (const item of $$(".legend li")) {
@@ -1387,6 +1744,11 @@ for (const input of $$("[data-setting]")) {
 }
 // In a call, the user's own voice is only heard by the microphone.
 $$("#kind input").forEach((i) => (i.onchange = () => change({ kind: i.value, listen: i.value === "meeting" ? "both" : "pc" })));
+
+$$("#make input").forEach((i) => (i.onchange = async () => {
+  await change({ make: i.value });
+  if (i.value !== "notes") await loadTargets().catch(fail);
+}));
 
 $("#import").onclick = (e) => busyButton(e.target, () => ask("importFiles"));
 $("#import-stop").onclick = (e) => {
@@ -1763,4 +2125,4 @@ document.body.dataset.phase = "idle";
 $("#reader").style.setProperty("--reading", SIZES[size]);
 openCurtain();
 route();
-ask("ready").then(showSettings).catch(fail);
+ask("ready").then(showSettings).then(loadTargets).catch(fail);

@@ -3,6 +3,7 @@ pub mod chunker;
 pub mod file;
 mod gate;
 mod resampler;
+pub mod soundtrack;
 
 use anyhow::Result;
 use chunker::{AudioChunk, Chunker, RATE};
@@ -42,7 +43,7 @@ impl FrontEnd {
     pub fn new(silence_rms: f32, inputs: &[Input]) -> Result<Self> {
         let track = |i: &Input| {
             Ok(Track {
-                resampler: Resampler::new(i.rate, i.channels)?,
+                resampler: Resampler::new(i.rate, RATE, i.channels)?,
                 gate: i.microphone.then(|| Gate::new(silence_rms)),
                 raw: Vec::new(),
                 ready: Vec::new(),
@@ -57,7 +58,7 @@ impl FrontEnd {
 
     /// Switches a source to a new format without losing pending audio.
     pub fn set_format(&mut self, source: usize, rate: usize, channels: usize) -> Result<()> {
-        self.tracks[source].resampler = Resampler::new(rate, channels)?;
+        self.tracks[source].resampler = Resampler::new(rate, RATE, channels)?;
         Ok(())
     }
 
@@ -152,13 +153,6 @@ impl FrontEnd {
     pub fn position(&self) -> f64 {
         self.chunker.samples() as f64 / RATE as f64
     }
-
-    /// How far a source has come, which can be ahead of the others.
-    pub fn position_of(&self, source: usize) -> f64 {
-        let track = &self.tracks[source];
-        let held = track.gate.as_ref().map_or(0, Gate::held);
-        self.position() + (track.ready.len() + held) as f64 / RATE as f64
-    }
 }
 
 #[cfg(test)]
@@ -193,7 +187,6 @@ mod tests {
         let who = |from, to| out[0].speaker(from, to);
         assert_eq!(who(1.0, 5.0), Some("Others"));
         assert_eq!(who(7.0, 11.0), Some("Me"));
-        assert!((front.position_of(0) - front.position_of(1)).abs() < 0.01);
     }
 
     #[test]

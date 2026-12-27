@@ -1,15 +1,19 @@
 //! The running app: tray icon, global shortcuts, window, and the worker threads behind them.
 
 use crate::audio::capture::{self, Cmd};
-use crate::config::{self, Config, Hotkeys, Settings, Style};
+use crate::config::{self, Config, Hotkeys, Listen, Make, Settings, Style};
 use crate::connect::notion::Notion;
 use crate::connect::{keys, ollama, service};
 use crate::connect::writer::{self, Writer};
 use crate::connect::{self, credentials};
 use crate::engine::Engine;
 use crate::events::{Emit, Event, Line};
+use crate::film::cut;
+use crate::film::targets::{self, Target};
 use crate::import;
 use crate::library;
+use crate::session::Segment;
+use crate::study;
 use crate::media::Video;
 use crate::window::AppWindow;
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,6 +32,7 @@ use std::time::{Duration, Instant};
 use tao::event::{Event as LoopEvent, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::run_return::EventLoopExtRunReturn;
+use tao::platform::windows::WindowExtWindows;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -36,7 +41,9 @@ use windows_sys::Win32::System::Threading::{
     NORMAL_PRIORITY_CLASS, SetEvent, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     WaitForSingleObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 
 /// As many as fit across the page.
 const LEVELS_KEPT: usize = 260;
@@ -72,9 +79,9 @@ fn next_phase(phase: Phase, cmd: Cmd) -> Option<Phase> {
     match (phase, cmd) {
         (Quitting, _) => None,
         (_, Cmd::Quit) => Some(Quitting),
-        (Idle | Paused, Cmd::Start) => Some(Recording),
+        (Idle | Paused, Cmd::Start(_)) => Some(Recording),
         (Recording, Cmd::Pause) => Some(Paused),
-        (Recording | Paused, Cmd::Save) => Some(phase),
+        (Recording | Paused, Cmd::Save | Cmd::Mark | Cmd::Microphone(_)) => Some(phase),
         (Recording | Paused, Cmd::Finish) => Some(Idle),
         _ => None,
     }
@@ -147,6 +154,8 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
                 emit(Event::Problem { text: format!("Recording stopped, restart the app: {e:#}") });
             }
         });
+        let root = settings.get().output_dir.clone();
+        scope.spawn(move || library::rescue(&root, capture::FILMING));
         // One at a time, so that two saves of a note cannot race each other.
         scope.spawn(|| {
             for note in export_rx {
@@ -233,6 +242,12 @@ struct Live {
     elapsed: f64,
     video: Option<Video>,
     problem: Option<String>,
+    /// What this session makes.
+    make: Make,
+    /// The size of the video so far.
+    bytes: u64,
+    /// Whether the microphone is heard, if this session has one.
+    microphone: Option<bool>,
 }
 
 struct App<'a> {
@@ -243,6 +258,10 @@ struct App<'a> {
     proxy: EventLoopProxy<Signal>,
     web_data: PathBuf,
     data_dir: PathBuf,
+    /// The notes folder, for the player in the window.
+    library: Arc<Mutex<PathBuf>>,
+    /// What the next video shows.
+    target: Target,
     tray: Tray,
     shortcuts: Shortcuts,
     window: Option<AppWindow>,
@@ -280,6 +299,8 @@ impl<'a> App<'a> {
                 config::project_dirs()?.data_local_dir().to_owned()
             },
             proxy,
+            library: Arc::new(Mutex::new(settings.get().output_dir.clone())),
+            target: Target::default(),
             tray: Tray::new()?,
             shortcuts,
             window: None,
@@ -290,6 +311,9 @@ impl<'a> App<'a> {
                 elapsed: 0.0,
                 video: None,
                 problem: None,
+                make: Make::Notes,
+                bytes: 0,
+                microphone: None,
             },
             lines: Vec::new(),
             levels: VecDeque::new(),
@@ -351,7 +375,7 @@ impl<'a> App<'a> {
             self.drop_window();
         }
         if self.window.is_none() {
-            match open_window(target, self.proxy.clone(), self.web_data.clone()) {
+            match open_window(target, self.proxy.clone(), self.web_data.clone(), self.library.clone()) {
                 Ok(window) => self.window = Some(window),
                 // The tray and the shortcuts still work without a window.
                 Err(e) => {
@@ -369,15 +393,21 @@ impl<'a> App<'a> {
     fn act(&mut self, action: &str, source: &str) {
         let recording = self.live.phase == Phase::Recording;
         let cmd = match action {
-            "start" => Cmd::Start,
+            "start" => Cmd::Start(self.target),
             "pause" => Cmd::Pause,
             "toggle" if recording => Cmd::Pause,
-            "toggle" => Cmd::Start,
+            "toggle" => Cmd::Start(self.target),
+            "mark" if self.live.make.notes() => Cmd::Mark,
+            "microphone" => match self.live.microphone {
+                Some(on) => Cmd::Microphone(!on),
+                None => return,
+            },
             "save" => Cmd::Save,
             // The shortcut ends a lecture that is already paused.
             "export" if self.live.phase == Phase::Paused => Cmd::Finish,
             "export" => Cmd::Save,
             "finish" => Cmd::Finish,
+            "mark" => return,
             "quit" => Cmd::Quit,
             _ => return tracing::warn!("Unknown action {action}"),
         };
@@ -394,7 +424,19 @@ impl<'a> App<'a> {
             // Nothing is left that could report back.
             let _ = self.proxy.send_event(Signal::Finished);
         }
-        if cmd == Cmd::Start && self.live.phase == Phase::Idle {
+        if cmd == Cmd::Mark {
+            // The page and the shortcut show that it worked.
+            return self.send(&json!({ "type": "marked" }));
+        }
+        if let Cmd::Microphone(on) = cmd {
+            self.live.microphone = Some(on);
+            return self.refresh();
+        }
+        if matches!(cmd, Cmd::Start(_)) && self.live.phase == Phase::Idle {
+            let cfg = self.settings.get();
+            self.live.make = cfg.make;
+            self.live.bytes = 0;
+            self.live.microphone = (cfg.listen != Listen::Pc).then_some(true);
             self.lines.clear();
             self.levels.clear();
             self.recorded = Duration::ZERO;
@@ -440,6 +482,17 @@ impl<'a> App<'a> {
                 }
                 return;
             }
+            Event::Filming { bytes } => {
+                self.live.bytes = *bytes;
+                return self.refresh();
+            }
+            Event::VideoEnded { text, stop } => {
+                if *stop {
+                    self.act("finish", "the end of the video");
+                }
+                self.live.problem = Some(text.clone());
+                return self.refresh();
+            }
             Event::PlaybackEnded => return self.act("finish", "the video that ended"),
             Event::Busy { busy } => {
                 self.live.busy = *busy;
@@ -469,14 +522,16 @@ impl<'a> App<'a> {
             Event::Lines { lines } => self.lines.extend(lines.iter().cloned()),
             Event::Saved { path, finished } => {
                 let cfg = self.settings.get();
-                if !cfg.folder.path.as_os_str().is_empty()
+                let is_note = !library::is_video(path);
+                if is_note
+                    && !cfg.folder.path.as_os_str().is_empty()
                     && let Err(e) = connect::copy_to_folder(&cfg.folder.path, &cfg.output_dir, path)
                 {
                     tracing::error!("Cannot copy the note: {e:#}");
                     self.live.problem = Some(format!("Cannot copy the note: {e:#}"));
                     self.refresh();
                 }
-                if *finished {
+                if *finished && is_note {
                     let _ = self.exports.send(path.clone());
                 }
                 let path = relative(&cfg.output_dir, path);
@@ -497,7 +552,21 @@ impl<'a> App<'a> {
         let running = self.recording_since.map(|s| s.elapsed()).unwrap_or_default();
         self.live.elapsed = (self.recorded + running).as_secs_f64();
         self.tray.update(&self.live);
+        self.stay_out_of_the_picture();
         self.send(&json!({ "type": "live", "live": self.live }));
+    }
+
+    /// A video of the screen does not show this window. Windows are recorded one by one, so there
+    /// it does not matter.
+    fn stay_out_of_the_picture(&self) {
+        let Some(window) = &self.window else { return };
+        let filming = self.live.phase != Phase::Idle && self.live.make.video();
+        let hide = filming && matches!(self.target, Target::Screen(_));
+        // SAFETY: plain Win32 call on a window of this thread.
+        unsafe {
+            let how = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+            SetWindowDisplayAffinity(window.window.hwnd() as _, how);
+        }
     }
 
     fn send(&self, message: &Value) {
@@ -509,7 +578,7 @@ impl<'a> App<'a> {
     fn request(&mut self, text: &str) {
         let Ok(request) = serde_json::from_str::<Value>(text) else { return };
         let name = request["name"].as_str().unwrap_or_default().to_owned();
-        let args = request["args"].clone();
+        let mut args = request["args"].clone();
         let id = request["id"].clone();
         let answer = match name.as_str() {
             "act" => {
@@ -536,6 +605,10 @@ impl<'a> App<'a> {
                 Ok(Value::Null)
             }
             "settings" => self.change_settings(args),
+            "choose" => args["id"].as_str().unwrap_or_default().parse().map(|target| {
+                self.target = target;
+                Value::Null
+            }),
             // Off while the user presses a new shortcut, or the old one would fire.
             "listenForShortcuts" => {
                 let on = args["on"].as_bool().unwrap_or(true);
@@ -543,6 +616,11 @@ impl<'a> App<'a> {
                 self.shortcuts.register(wanted.as_ref()).map(|()| Value::Null)
             }
             _ => {
+                match name.as_str() {
+                    "askLive" => args["lines"] = json!(self.lines),
+                    "targets" => args["chosen"] = json!(self.target),
+                    _ => {}
+                }
                 // Files, dialogs and the network can be slow, so they get their own thread.
                 let (cfg, data) = (self.settings.get(), self.data_dir.clone());
                 let proxy = self.proxy.clone();
@@ -568,6 +646,7 @@ impl<'a> App<'a> {
         }
         let before = self.settings.get().hotkeys.clone();
         let cfg = self.settings.change(patch)?;
+        *self.library.lock().unwrap() = cfg.output_dir.clone();
         if cfg.hotkeys != before {
             self.shortcuts.register(Some(&cfg.hotkeys))?;
         }
@@ -602,10 +681,11 @@ fn open_window(
     target: &EventLoopWindowTarget<Signal>,
     proxy: EventLoopProxy<Signal>,
     web_data: PathBuf,
+    library: Arc<Mutex<PathBuf>>,
 ) -> Result<AppWindow> {
     // SAFETY: plain Win32 call on the pseudo-handle of this process.
     unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
-    let window = AppWindow::open(target, proxy, web_data);
+    let window = AppWindow::open(target, proxy, web_data, library);
     work_in_background();
     window
 }
@@ -626,8 +706,19 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
     let note = || library::resolve(&cfg.output_dir, text("path"));
     Ok(match name {
         "notes" => json!(library::list(&cfg.output_dir, text("query"))),
+        // The screens and windows, and which one is recorded: the screen if the chosen one is gone.
+        "targets" => {
+            let all = targets::list();
+            let chosen = text("chosen").parse().unwrap_or_default();
+            let chosen = if all.iter().any(|c| c.id == chosen) { chosen } else { Target::default() };
+            json!({ "all": all, "chosen": chosen })
+        }
+        "note" if library::is_video(&note()?) => {
+            json!({ "text": "", "video": note()?.is_file().then(|| text("path")) })
+        }
         "note" => json!({
             "text": std::fs::read_to_string(note()?).context("Cannot open this note")?,
+            "video": library::video_of(&note()?).map(|v| relative(&cfg.output_dir, &v)),
             "notionLink": Notion::link(data_dir, text("path")),
             "edited": library::is_edited(&cfg.output_dir, &note()?),
         }),
@@ -651,7 +742,7 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
         }
         "openNote" => {
             let path = note()?;
-            path.metadata().context("This note is gone")?;
+            path.metadata().context("This is gone")?;
             Command::new("explorer").arg(windows_path(&path)).spawn()?;
             Value::Null
         }
@@ -702,6 +793,21 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
             let writer = Writer::connect(&cfg.exam_notes)?;
             library::ask(cfg, &writer, &note()?, text("question"))?
         }
+        "askAll" => library::ask_all(cfg, &Writer::connect(&cfg.exam_notes)?, text("question"))?,
+        "askLive" => ask_live(cfg, args)?,
+        "rework" => {
+            let writer = Writer::connect(&cfg.exam_notes)?;
+            library::rework(cfg, &writer, &note()?, text("tool"), text("wish"))?
+        }
+        "quiz" => library::quiz(cfg, &Writer::connect(&cfg.exam_notes)?, &note()?)?,
+        "addNote" => {
+            json!(relative(&cfg.output_dir, &library::add(&note()?, text("title"), text("text"))?))
+        }
+        "makeNotes" => {
+            import::run(cfg, &[note()?], emit)?;
+            Value::Null
+        }
+        "cutVideo" => cut_video(&note()?, args)?,
         "exportNote" => export_note(cfg, &note()?, text("form"))?,
         "importFiles" => import_files(cfg, emit)?,
         "stopImport" => {
@@ -771,6 +877,43 @@ fn import_files(cfg: &Config, emit: &Emit) -> Result<Value> {
         .unwrap_or_default();
     import::run(cfg, &files, emit)?;
     Ok(json!(files.len()))
+}
+
+/// Answers a question about what has been said so far.
+fn ask_live(cfg: &Config, args: &Value) -> Result<Value> {
+    let segments: Vec<Segment> = args["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let start = l["start"].as_f64()?;
+            Some(Segment { start, end: start, text: l["text"].as_str()?.to_owned() })
+        })
+        .collect();
+    if segments.is_empty() {
+        bail!("Nothing has been written down yet, wait for the first lines");
+    }
+    let question = args["question"].as_str().unwrap_or_default();
+    study::answer(&Writer::connect(&cfg.exam_notes)?, "This is still going on.", &segments, question)
+}
+
+/// Saves a part of a video, or its sound, where the user wants it. Returns the place, if any.
+fn cut_video(video: &Path, args: &Value) -> Result<Value> {
+    let time = |key: &str, other: f64| args[key].as_f64().unwrap_or(other);
+    let picture = args["picture"].as_bool().unwrap_or(true);
+    let (kind, ending, what) = if picture { ("Video", "mp4", "clip") } else { ("Sound", "m4a", "sound") };
+    let name = video.file_stem().unwrap_or_default().to_string_lossy();
+    let place = rfd::FileDialog::new()
+        .add_filter(kind, &[ending])
+        .set_file_name(format!("{name} ({what}).{ending}"))
+        .save_file();
+    if let Some(place) = &place {
+        if place == video {
+            bail!("Choose another name, this is the video itself");
+        }
+        cut::cut(video, place, time("from", 0.0), time("to", f64::MAX), picture)?;
+    }
+    Ok(json!(place))
 }
 
 /// Saves a copy of a note in another form, where the user wants it. Returns the place, if any.
@@ -870,7 +1013,7 @@ impl Shortcuts {
         self.taken.clear();
         self.replaced.clear();
         for (text, action) in
-            [(&keys.start, "start"), (&keys.pause, "pause"), (&keys.export, "export")]
+            [(&keys.start, "start"), (&keys.pause, "pause"), (&keys.export, "export"), (&keys.mark, "mark")]
         {
             let register =
                 |text: &str| -> Result<HotKey> {
@@ -921,7 +1064,7 @@ impl Tray {
 
     fn new() -> Result<Self> {
         let toggle = MenuItem::with_id("toggle", "Start recording", true, None);
-        let finish = MenuItem::with_id("finish", "Finish and write notes", false, None);
+        let finish = MenuItem::with_id("finish", "Finish", false, None);
         let menu = Menu::with_items(&[
             &MenuItem::with_id(Self::OPEN, "Open LectureNexus", true, None),
             &PredefinedMenuItem::separator(),
@@ -982,12 +1125,12 @@ mod tests {
     #[test]
     fn commands_only_apply_where_they_make_sense() {
         use Phase::*;
-        assert_eq!(next_phase(Idle, Cmd::Start), Some(Recording));
-        assert_eq!(next_phase(Recording, Cmd::Start), None);
+        assert_eq!(next_phase(Idle, Cmd::Start(Target::default())), Some(Recording));
+        assert_eq!(next_phase(Recording, Cmd::Start(Target::default())), None);
         assert_eq!(next_phase(Paused, Cmd::Finish), Some(Idle));
         assert_eq!(next_phase(Idle, Cmd::Finish), None);
         assert_eq!(next_phase(Idle, Cmd::Save), None);
-        assert_eq!(next_phase(Quitting, Cmd::Start), None);
+        assert_eq!(next_phase(Quitting, Cmd::Start(Target::default())), None);
         assert_eq!(next_phase(Recording, Cmd::Quit), Some(Quitting));
     }
 

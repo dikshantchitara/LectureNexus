@@ -6,6 +6,7 @@ mod config;
 mod connect;
 mod engine;
 mod events;
+mod film;
 mod import;
 mod library;
 mod media;
@@ -21,6 +22,7 @@ use config::Settings;
 use crossbeam_channel::{Sender, bounded};
 use engine::{Engine, Msg};
 use events::{Emit, Event};
+use film::targets::{self, Target};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,10 +42,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Record system audio for a fixed time, without the window.
+    /// Record for a fixed time, without the app's window.
     Record {
         #[arg(long)]
         seconds: u64,
+        /// If the settings ask for a video: the window with this in its title, not the screen.
+        #[arg(long)]
+        window: Option<String>,
     },
     /// Turn an audio or video file into notes.
     #[command(alias = "wav")]
@@ -80,11 +85,18 @@ fn run(cli: Cli) -> Result<()> {
     }
     match cli.command {
         None => app::run(&settings, cli.config.as_deref()),
-        Some(Command::Record { seconds }) => print_saved(transcribe(&settings, |tx, emit| {
+        Some(Command::Record { seconds, window }) => print_saved(transcribe(&settings, |tx, emit| {
+            let target = match window {
+                Some(title) => {
+                    let found = targets::list().into_iter().find(|c| c.name.contains(&title));
+                    found.with_context(|| format!("No window is called {title}"))?.id
+                }
+                None => Target::default(),
+            };
             let (cmds, cmd_rx) = bounded(2);
             std::thread::scope(|scope| {
                 let producer = scope.spawn(|| capture::run(cmd_rx, tx, &settings, emit));
-                cmds.send(Cmd::Start)?;
+                cmds.send(Cmd::Start(target))?;
                 std::thread::sleep(Duration::from_secs(seconds));
                 cmds.send(Cmd::Quit)?;
                 producer.join().map_err(|_| anyhow!("Recording crashed, see the log"))?

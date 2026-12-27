@@ -17,6 +17,8 @@ pub struct Header<'a> {
     pub model: &'a str,
     /// Seconds of audio that could not be transcribed.
     pub skipped: f64,
+    /// Moments that the user marked, in seconds.
+    pub marks: &'a [f64],
 }
 
 /// The title and the facts about the recording.
@@ -48,6 +50,7 @@ pub fn head(header: &Header) -> String {
 
 pub fn render(header: &Header, notes: &Notes) -> String {
     let mut md = head(header);
+    marks(&mut md, header.marks, &notes.transcript);
     let meeting = header.style == Style::Meeting;
     if meeting {
         section(&mut md, "✅ Decisions", &notes.decisions);
@@ -89,6 +92,30 @@ pub fn render(header: &Header, notes: &Notes) -> String {
     }
     transcript(&mut md, &notes.transcript);
     md
+}
+
+/// What was said when the user marked a moment. The mark comes a little after the words.
+pub fn marks(md: &mut String, marks: &[f64], transcript: &[Segment]) {
+    const BEFORE: f64 = 8.0;
+    let mut said: Vec<&[Segment]> = marks
+        .iter()
+        .map(|mark| {
+            let from = transcript.partition_point(|s| s.end <= mark - BEFORE);
+            let to = transcript.partition_point(|s| s.start <= *mark);
+            // After a silence, the last words before it.
+            &transcript[from.min(to.saturating_sub(1))..to]
+        })
+        .filter(|said| !said.is_empty())
+        .collect();
+    said.sort_by(|a, b| a[0].start.total_cmp(&b[0].start));
+    said.dedup_by_key(|s| s[0].start as u64);
+    if !said.is_empty() {
+        md.push_str("\n## ⭐ Marked Moments\n");
+    }
+    for part in said {
+        let text: Vec<_> = part.iter().map(|s| s.text.as_str()).collect();
+        bullet(md, part[0].start, &text.join(" "));
+    }
 }
 
 pub fn transcript(md: &mut String, segments: &[Segment]) {
@@ -177,6 +204,20 @@ Remember this!
 Thank you.";
 
     #[test]
+    fn a_mark_shows_what_was_said_just_before() {
+        let said = |start: f64, text: &str| Segment { start, end: start + 5.0, text: text.into() };
+        let transcript = [said(0.0, "one"), said(5.0, "two"), said(10.0, "three"), said(60.0, "four")];
+        let mut md = String::new();
+        // Twice the same moment, one in the silence, and one before anything was said.
+        marks(&mut md, &[40.0, 14.0, 14.5, 0.0], &transcript[..]);
+        assert_eq!(md, "\n## ⭐ Marked Moments\n- `[00:00]` one\n- `[00:05]` two three\n- `[00:10]` three\n");
+        let mut md = String::new();
+        marks(&mut md, &[], &transcript);
+        marks(&mut md, &[3.0], &[]);
+        assert!(md.is_empty(), "{md}");
+    }
+
+    #[test]
     fn lecture_becomes_structured_notes() {
         let segments: Vec<Segment> = LECTURE
             .lines()
@@ -192,6 +233,7 @@ Thank you.";
             duration: 84.0,
             model: "ggml-base.en-q5_1",
             skipped: 0.0,
+            marks: &[],
         };
         let md = render(&header, &notes);
         println!("{md}");
@@ -236,6 +278,7 @@ Thank you.";
             duration: 12.0,
             model: "m",
             skipped: 0.0,
+            marks: &[],
         };
         let md = render(&header, &NoteEngine::new(&Config::parse("").unwrap()).unwrap().build(&segments));
         assert!(md.starts_with("# Meeting — 2026-01-02 03:04\n"), "{md}");

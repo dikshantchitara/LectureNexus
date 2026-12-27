@@ -19,6 +19,7 @@
   --color-yellow: oklch(0.89 0.155 97);
   --color-blue: oklch(0.82 0.1 232);
   --color-pink: oklch(0.8 0.125 358);
+  --color-shade: oklch(0.18 0.035 166 / 0.72);
   --color-orange: oklch(0.82 0.13 58);
   --font-body: "Anek Latin", "Nirmala UI", "Segoe UI", sans-serif;
   --text-s: 0.9375rem;
@@ -121,7 +122,7 @@ textarea { width: 100%; padding: var(--space-2) var(--space-3); resize: vertical
 .choice input:focus-visible + span { outline: 3px solid var(--color-chalk); outline-offset: 2px; }
 
 /* Views */
-main { overflow-y: auto; scrollbar-gutter: stable; scrollbar-color: var(--color-edge) transparent; view-transition-name: view; }
+main { position: relative; overflow-y: auto; scrollbar-gutter: stable; scrollbar-color: var(--color-edge) transparent; view-transition-name: view; }
 main > section { max-width: 68rem; margin: 0 auto; padding: var(--space-6) var(--space-5) var(--space-7); }
 
 /* Record */
@@ -141,6 +142,32 @@ main > section { max-width: 68rem; margin: 0 auto; padding: var(--space-6) var(-
 .ring path { stroke-dasharray: 1; stroke: var(--color-yellow); stroke-width: 3; }
 .start:hover ~ .ring path { animation: draw 620ms var(--ease-out); }
 .js body:is([data-phase="recording"], [data-phase="paused"]) .ring { opacity: 0; }
+/* With a video, what it shows stands beside the start button, like a picture pinned to the board. */
+body:not([data-make="notes"]) .desk { display: grid; grid-template-columns: minmax(0, 26rem) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: var(--space-6); margin-top: var(--space-5); }
+body:not([data-make="notes"]) .stage { margin-top: 0; }
+body[data-phase="idle"]:not([data-make="notes"]) .controls { justify-content: start; align-items: start; }
+/* While recording, the words need the room. */
+body:not([data-phase="idle"], [data-make="notes"]) .desk { grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); margin-top: var(--space-4); }
+.shot { grid-row: 1 / 3; margin: 0; width: 100%; align-content: start; display: grid; gap: var(--space-2); animation: rise 260ms var(--ease-out); }
+.shot img { width: 100%; aspect-ratio: 16 / 10; object-fit: contain; background: var(--color-board-down); border: 1.5px solid var(--color-edge); border-radius: var(--radius); transition: border-color var(--dur-short); }
+.shot.empty img, .target img.empty { visibility: hidden; }
+body[data-phase="recording"] .shot img { border-color: var(--color-yellow); }
+.shot figcaption { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 44px; font-size: var(--text-s); font-variant-numeric: tabular-nums; }
+.shot figcaption span { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+body[data-make="video"] #language { display: none; }
+.targets { width: min(58rem, calc(100% - 4rem)); max-height: calc(100% - 4rem); padding: var(--space-5); color: var(--color-chalk); background: var(--color-board-up); border: 1.5px solid var(--color-edge); border-radius: var(--radius); overflow-y: auto; }
+.targets::backdrop { background: var(--color-shade); }
+.targets > form { margin-top: var(--space-4); }
+.target-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: var(--space-3); margin: var(--space-4) 0; }
+.target { display: grid; gap: var(--space-2); padding: var(--space-2); justify-items: stretch; white-space: normal; border-color: transparent; background: var(--color-board-down); }
+.target:hover { background: var(--color-board); }
+.target:active { transform: scale(0.98); }
+.target[aria-pressed="true"] { border-color: var(--color-yellow); }
+.target img { width: 100%; aspect-ratio: 16 / 10; object-fit: contain; }
+.target span { font-size: var(--text-s); text-align: left; min-height: 2.4em; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.catch-up { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-4) 0; }
+.catch-up input { flex: 1 1 16rem; min-width: 0; }
+#live-answers { margin-bottom: var(--space-5); }
 .controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
 body[data-phase="idle"] .controls { justify-content: center; }
 body[data-phase="idle"] .live-only { display: none; }
@@ -216,6 +243,18 @@ main > #notes { max-width: 84rem; height: 100%; display: grid; grid-template-col
 .note:hover { background: var(--color-board-up); }
 .note[aria-current] { background: var(--color-board-up); box-shadow: inset 3px 0 0 var(--color-chalk); }
 .note-title { line-height: 1.3; overflow-wrap: anywhere; }
+.film { width: 0.85em; height: 0.85em; margin-right: var(--space-2); vertical-align: -0.05em; }
+.film path { stroke: var(--color-yellow); stroke-width: 3; }
+.player { position: sticky; top: 0; z-index: 2; margin: var(--space-4) 0 0; padding-bottom: var(--space-3); background: var(--color-board); }
+.player video { display: block; width: 100%; max-height: min(42vh, 30rem); background: var(--color-board-down); border-radius: var(--radius); }
+.reader:has(.player) .line, .reader:has(.player) :is(h2, h3) { scroll-margin-top: calc(min(42vh, 30rem) + 2rem); }
+.reader time button, .reader .from { min-height: 0; padding: 0; border: 0; border-radius: 2px; font: inherit; color: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--color-edge); }
+.reader time button { min-height: 28px; }
+.reader time button:hover, .reader .from:hover { background: none; color: var(--color-chalk); text-decoration-color: currentColor; }
+.line.said p { background: var(--color-board-up); box-shadow: 0 0 0 6px var(--color-board-up); border-radius: 2px; }
+.line.starred { color: var(--color-yellow); animation: chalk 260ms var(--ease-out); }
+.ask-all { display: grid; gap: var(--space-4); max-width: 44rem; padding-top: var(--space-4); }
+.ask-all input { width: 100%; }
 .note-meta { display: flex; justify-content: space-between; gap: var(--space-3); font-size: var(--text-s); color: var(--color-dust); font-variant-numeric: tabular-nums; }
 /* Where in the lecture the marks fall. */
 .track { position: relative; height: 14px; margin: 2px 0; background: linear-gradient(var(--color-edge), var(--color-edge)) 0 50% / 100% 1px no-repeat; }
@@ -233,6 +272,21 @@ main > #notes { max-width: 84rem; height: 100%; display: grid; grid-template-col
 .panel { display: grid; justify-items: start; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-4) var(--space-5); background: var(--color-board-up); border-radius: var(--radius); animation: rise 220ms var(--ease-out); }
 .panel label, .panel input { width: 100%; }
 .panel select { width: auto; }
+.wish { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); width: 100%; }
+.wish label { flex: 1 1 14rem; max-width: 30rem; }
+.wish select { width: 100%; }
+.options ~ button { margin-top: var(--space-3); }
+.options { display: grid; gap: var(--space-2); margin: var(--space-3) 0; max-width: 40rem; }
+.option { white-space: normal; text-align: left; justify-items: start; padding: var(--space-2) var(--space-4); }
+.option:disabled { color: var(--color-chalk); }
+.option[data-verdict="right"] { border-color: var(--color-blue); box-shadow: inset 4px 0 0 var(--color-blue); }
+.option[data-verdict="wrong"] { border-color: var(--color-orange); box-shadow: inset 4px 0 0 var(--color-orange); }
+.prose { display: grid; gap: var(--space-3); max-width: 68ch; user-select: text; }
+.reader .prose :is(h2, h3) { margin: var(--space-3) 0 0; }
+.prose .steps { color: inherit; padding-left: 1.6rem; }
+.prose .inner { margin-left: var(--space-5); }
+.prose table { border-collapse: collapse; display: block; overflow-x: auto; }
+.prose :is(th, td) { padding: var(--space-2) var(--space-3); border: 1px solid var(--color-rule); text-align: left; vertical-align: top; }
 .answers { display: grid; gap: var(--space-4); width: 100%; }
 .answers:empty { display: none; }
 .answers > div { padding-top: var(--space-3); border-top: 1px solid var(--color-rule); animation: rise 220ms var(--ease-out); }
@@ -361,6 +415,10 @@ main > #log { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1f
 @keyframes leave { to { opacity: 0; transform: translateX(calc(var(--direction, 1) * -36px)); } }
 @keyframes enter { from { opacity: 0; transform: translateX(calc(var(--direction, 1) * 48px)); } }
 
+@media (max-width: 58rem) {
+  body:not([data-make="notes"]) .desk.desk { grid-template-columns: minmax(0, 1fr); }
+  .shot { grid-row: auto; max-width: 24rem; margin: 0 auto var(--space-4); }
+}
 @media (max-width: 60rem) {
   main > #notes { grid-template-columns: minmax(0, 1fr); }
   #notes[data-reading] .shelf, #notes:not([data-reading]) .reader { display: none; }
@@ -370,7 +428,7 @@ main > #log { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1f
 @media print {
   :root { color-scheme: light; --color-board: white; --color-board-up: white; --color-board-down: white; --color-chalk: black; --color-dust: black; --color-rule: silver; }
   html, body, main, main > #notes, .reader { display: block !important; height: auto !important; max-width: none !important; overflow: visible !important; padding: 0 !important; background: var(--color-board); color: var(--color-chalk); }
-  body > :not(main), main > section:not(#notes), .shelf, .reader .buttons, .reader .track, .panel, .turn, .edit-tools, details.transcript, .qa summary::before { display: none !important; }
+  body > :not(main), main > section:not(#notes), .shelf, .reader .buttons, .reader .track, .player, .panel, .turn, .edit-tools, details.transcript, .qa summary::before { display: none !important; }
   /* The window paints page margins green, so the page has none and the text keeps its distance. */
   @page { margin: 0; }
   main .reader { padding: 14mm !important; box-decoration-break: clone; }

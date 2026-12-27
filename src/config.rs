@@ -20,7 +20,9 @@ const DEFAULTS: &str = include_str!("config.default.toml");
 pub struct Config {
     pub language: String,
     pub kind: Style,
+    pub make: Make,
     pub listen: Listen,
+    pub quality: Quality,
     pub output_dir: PathBuf,
     pub summary_ratio: f32,
     pub follow_video: bool,
@@ -74,6 +76,58 @@ pub enum Style {
     Summary,
 }
 
+/// What a session leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Make {
+    Notes,
+    Both,
+    Video,
+}
+
+impl Make {
+    pub fn notes(self) -> bool {
+        self != Self::Video
+    }
+
+    pub fn video(self) -> bool {
+        self != Self::Notes
+    }
+}
+
+/// How videos are recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Small,
+    Normal,
+    Sharp,
+}
+
+impl Quality {
+    /// Pictures per second.
+    pub fn pictures(self) -> u32 {
+        if self == Self::Small { 15 } else { 30 }
+    }
+
+    /// The largest width and height.
+    pub fn largest(self) -> (u32, u32) {
+        if self == Self::Sharp { (3840, 2160) } else { (1920, 1080) }
+    }
+
+    /// Bits per second for a video of this size.
+    pub fn bits(self, (w, h): (u32, u32)) -> u32 {
+        let full_hd = match self {
+            Self::Small => 1_500_000.0,
+            Self::Normal => 4_000_000.0,
+            Self::Sharp => 9_000_000.0,
+        };
+        // Text in small windows needs more than its share.
+        let share = f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
+        (full_hd * share.sqrt().max(share)) as u32
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Listen {
@@ -88,6 +142,7 @@ pub struct Hotkeys {
     pub start: String,
     pub pause: String,
     pub export: String,
+    pub mark: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

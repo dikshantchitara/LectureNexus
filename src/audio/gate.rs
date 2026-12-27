@@ -32,11 +32,6 @@ impl Gate {
         }
     }
 
-    /// Samples taken in but not given out yet.
-    pub fn held(&self) -> usize {
-        self.waiting.len() * BLOCK + self.partial.len()
-    }
-
     pub fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
         for &sample in samples {
             self.partial.push(sample);
