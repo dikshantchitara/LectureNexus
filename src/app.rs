@@ -383,10 +383,14 @@ impl Daily {
             }
         }
         if cfg.updates && self.update != today {
-            self.update = today;
             match update::check(&cfg.update_address) {
-                Ok(Some(release)) => emit(Event::UpdateFound { version: release.version }),
-                Ok(None) => {}
+                Ok(found) => {
+                    self.update = today;
+                    if let Some(release) = found {
+                        emit(Event::UpdateFound { version: release.version });
+                    }
+                }
+                // Without the internet, it is tried again later the same day.
                 Err(e) => tracing::warn!("Cannot look for updates: {e:#}"),
             }
         }
@@ -916,6 +920,12 @@ impl<'a> App<'a> {
                 }
                 // It is tried again later, so the list is enough.
                 self.notices.add(Kind::Problem, &what, &text, Some(path));
+                return self.send(&json!({ "type": "notices", "list": self.notices.list() }));
+            }
+            Event::TooShort { path } => {
+                let (path, title) = self.name_of(path);
+                let text = format!("{title}. The plain notes are saved. AI notes need about {} words.", study::MIN_WORDS);
+                self.notices.add(Kind::Info, "Too short for AI notes", &text, Some(path));
                 return self.send(&json!({ "type": "notices", "list": self.notices.list() }));
             }
             Event::Waiting { left } => self.waiting = *left,
@@ -1479,6 +1489,10 @@ fn export_note(cfg: &Config, note: &Path, form: &str) -> Result<Value> {
 fn auto_study(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
     let wanted = cfg.exam_notes.auto_write && !QUITTING.load(Ordering::Relaxed);
     if !wanted || !writer::is_available(&cfg.exam_notes) {
+        return Ok(note.to_owned());
+    }
+    if !library::is_long_enough(&cfg.output_dir, note) {
+        emit(Event::TooShort { path: note.to_owned() });
         return Ok(note.to_owned());
     }
     write_with_model(cfg, note, None, emit)

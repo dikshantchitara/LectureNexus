@@ -160,7 +160,9 @@ pub fn one_line(text: &str) -> String {
 
 /// Replaces the file in one step, so a crash mid-save cannot destroy earlier notes.
 pub fn save(path: &Path, markdown: &str) -> Result<()> {
-    let tmp = path.with_extension("md.tmp");
+    // The whole name, because a transcript and its note differ only in their endings.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     std::fs::write(&tmp, markdown)
         .and_then(|()| std::fs::rename(&tmp, path))
         .with_context(|| format!("Cannot write {}", path.display()))

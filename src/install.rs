@@ -145,6 +145,10 @@ pub fn is_installed() -> bool {
 
 pub fn install() -> Result<()> {
     Places::of_this_user()?.install(&std::env::current_exe()?)?;
+    // It may have been switched on for the copy in the Downloads folder.
+    if starts_at_sign_in() {
+        start_at_sign_in(true)?;
+    }
     tracing::info!("Installed {VERSION}");
     Ok(())
 }

@@ -34,6 +34,12 @@ fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq
     https_agent(timeout).get(url).header("User-Agent", "LectureNexus").call()
 }
 
+/// The exact reason only helps in the log.
+fn unreachable(e: ureq::Error) -> anyhow::Error {
+    tracing::warn!("Cannot reach the server for updates: {e}");
+    anyhow::anyhow!("Cannot reach the server for updates. Check the internet connection")
+}
+
 /// What comes over an open line could be changed on the way.
 fn is_safe(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://127.0.0.1:")
@@ -53,7 +59,7 @@ pub fn check(address: &str) -> Result<Option<Release>> {
 
 fn latest(address: &str) -> Result<Value> {
     ensure!(is_safe(address), "The address for updates must begin with https://");
-    let mut response = get(address, Some(Duration::from_secs(20))).context("The server for updates does not answer")?;
+    let mut response = get(address, Some(Duration::from_secs(20))).map_err(unreachable)?;
     match response.status().as_u16() {
         200 => {}
         404 => bail!("No version is published there yet"),
@@ -92,7 +98,7 @@ pub fn fetch(release: &Release, folder: &Path, progress: &dyn Fn(u64)) -> Result
 
 fn fetch_to(place: &Path, release: &Release, progress: &dyn Fn(u64)) -> Result<()> {
     let mut file = std::fs::File::create(place).with_context(|| format!("Cannot write {}", place.display()))?;
-    let mut response = get(&release.url, None).context("Cannot start the download")?;
+    let mut response = get(&release.url, None).map_err(unreachable)?;
     ensure!(response.status() == 200, "The server answers with error {}", response.status().as_u16());
     // One byte more shows that the file is too large.
     let mut body = response.body_mut().with_config().limit(release.size + 1).reader();
@@ -124,7 +130,10 @@ pub fn start(fetched: &Path) -> Result<()> {
     let own = std::env::current_exe()?;
     // Next to the exe, because only within a drive the last step is all or nothing.
     let new = own.with_extension("new.exe");
-    std::fs::copy(fetched, &new).context("Cannot write next to the app. Move it to a folder of your own")?;
+    if let Err(e) = std::fs::copy(fetched, &new) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e).context("Cannot write next to the app. Is the disk full, or the folder protected?");
+    }
     let _ = std::fs::remove_file(fetched);
     install::swap(&new, &own)?;
     Command::new(&own).args(std::env::args_os().skip(1)).spawn().context("The new version does not start")?;

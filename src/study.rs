@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 /// Words the model reads at a time. More makes it skip things.
 const PART_WORDS: usize = 1800;
 /// Too little to write notes from.
-const MIN_WORDS: usize = 40;
+pub const MIN_WORDS: usize = 40;
 /// Parts that are worked on at the same time.
 const WORKERS: usize = 3;
 /// Parts of a long transcript that are read to answer a question.
@@ -277,7 +277,7 @@ pub fn make(
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(Guide, String)> {
     let parts = split(transcript);
-    ensure!(is_enough(transcript), "There is too little speech in this recording for such notes");
+    ensure!(is_enough(transcript), "This is too short for AI notes, they need about {MIN_WORDS} words");
 
     let task = task(style, cfg);
     let next = AtomicUsize::new(0);

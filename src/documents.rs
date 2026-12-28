@@ -79,21 +79,24 @@ fn read_pdf(path: &Path, progress: &dyn Fn(u64)) -> Result<Vec<Page>> {
         Vec::new()
     });
     texts.resize(count as usize, String::new());
-    let mut eyes = None;
+    // Windows may have none for the languages of this PC. The pages with text are still worth it.
+    let mut eyes: Option<Option<OcrEngine>> = None;
     let mut pages = Vec::new();
     for (n, text) in texts.into_iter().enumerate() {
         progress(n as u64 * 100 / u64::from(count.max(1)));
         // A few letters can be a page number on a scanned page.
         let page = match text.trim().chars().count() < 20 {
             true => {
-                let eyes = match &eyes {
-                    Some(eyes) => eyes,
-                    None => eyes.insert(OcrEngine::TryCreateFromUserProfileLanguages()?),
-                };
-                look_at(&document, n as u32, eyes).unwrap_or_else(|e| {
-                    tracing::warn!("Cannot recognise the text of page {}: {e:#}", n + 1);
-                    pieces(&text)
-                })
+                let eyes = eyes.get_or_insert_with(|| open_eyes().inspect_err(|e| tracing::warn!("{e:#}")).ok());
+                let seen = eyes.as_ref().map(|eyes| look_at(&document, n as u32, eyes));
+                match seen {
+                    Some(Ok(page)) => page,
+                    Some(Err(e)) => {
+                        tracing::warn!("Cannot recognise the text of page {}: {e:#}", n + 1);
+                        pieces(&text)
+                    }
+                    None => pieces(&text),
+                }
             }
             false => pieces(&text),
         };
@@ -139,6 +142,11 @@ fn pdf_text(path: &Path) -> Result<Vec<String>> {
             pages.push(String::from_utf16_lossy(&text));
         }
     }
+}
+
+fn open_eyes() -> Result<OcrEngine> {
+    let any = || OcrEngine::TryCreateFromLanguage(&OcrEngine::AvailableRecognizerLanguages()?.GetAt(0)?);
+    OcrEngine::TryCreateFromUserProfileLanguages().or_else(|_| any()).context("Windows has no text recognition installed")
 }
 
 /// The text on the picture of a page.
@@ -230,8 +238,21 @@ fn decode(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
         [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
-        _ => String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_owned(),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
+            Err(_) => from_code_page(bytes),
+        },
     }
+}
+
+/// Older programs write in the code page of this PC.
+fn from_code_page(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    let mut wide = vec![0u16; bytes.len()];
+    let size = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    // SAFETY: both buffers are at least `size` long, and a letter never becomes more units than it has bytes.
+    let length = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), size, wide.as_mut_ptr(), size) };
+    String::from_utf16_lossy(&wide[..length.max(0) as usize])
 }
 
 // ---------- Word and PowerPoint ----------
@@ -263,6 +284,9 @@ fn walk(xml: &str) -> impl Iterator<Item = Piece<'_>> {
             let name = tag.split(char::is_whitespace).next().unwrap_or(tag).trim_end_matches('/');
             if tag.ends_with('/') {
                 closing = Some(name);
+            } else if name == "mc:Fallback" {
+                // The same once more, for programs that are older than the first way to say it.
+                rest = rest.split_once("</mc:Fallback>").map_or("", |(_, after)| after);
             }
             return Some(Piece::Open(name));
         }
@@ -349,8 +373,13 @@ fn word(archive: &Archive) -> Result<Vec<Page>> {
 
 fn slides(archive: &Archive) -> Result<Vec<Page>> {
     let mut pages = Vec::new();
-    for n in 1.. {
-        let Ok(xml) = archive.text(&format!("ppt/slides/slide{n}.xml")) else { break };
+    // Some programs leave the numbers of deleted slides out.
+    for n in 1..=999 {
+        let name = format!("ppt/slides/slide{n}.xml");
+        if archive.find(&name).is_none() {
+            continue;
+        }
+        let xml = archive.text(&name)?;
         pages.push(Page::new());
         let mut paragraph = String::new();
         let mut is_text = false;
@@ -463,6 +492,10 @@ mod tests {
     fn slides_are_pages_and_damaged_files_are_refused() {
         let slide = |text: &str| format!("<p:sld><a:p><a:r><a:t>{text}</a:t></a:r></a:p><a:p/></p:sld>");
         let (one, two) = (slide("First"), slide("Second"));
+        // The third of five slides was deleted, and one says something twice.
+        let twice = slide("Third</a:t><mc:Choice/><mc:Fallback><a:t>Third</a:t></mc:Fallback><a:t>");
+        let gap = zip(&[("ppt/slides/slide1.xml", &one), ("ppt/slides/slide4.xml", &twice)]);
+        assert_eq!(slides(&Archive { bytes: gap }).unwrap(), [["First"], ["Third"]]);
         let bytes = zip(&[("ppt/slides/slide1.xml", &one), ("ppt/slides/slide2.xml", &two)]);
         assert_eq!(slides(&Archive { bytes: bytes.clone() }).unwrap(), [["First"], ["Second"]]);
         // Cut or changed anywhere, it must fail and not crash.
@@ -473,6 +506,8 @@ mod tests {
             let _ = slides(&Archive { bytes: bytes[..n].to_vec() });
         }
         assert_eq!(decode(&[0xFF, 0xFE, 0x41, 0]), "A");
+        assert_eq!(decode("\u{feff}हिंदी".as_bytes()), "हिंदी");
+        assert_eq!(decode(b"plain \xE9").chars().count(), 7);
         let long = "One sentence that says something. ".repeat(30);
         assert!(pieces(&long).iter().all(|p| p.len() < 300) && pieces(&long).len() > 3);
     }

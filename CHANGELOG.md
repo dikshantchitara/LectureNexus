@@ -1,5 +1,15 @@
 # Changes
 
+## 0.6.2, 2026-12-28
+
+- A short recording is no longer called a failure. The app says that it is too short for AI notes.
+- Marks and quizzes of a note are never replaced by nothing when their file cannot be read for a moment.
+- Word files with text boxes are not read twice, and PowerPoint files with missing slide numbers are read to the end.
+- Text files from older programs keep their accents and quotation marks.
+- A PDF with a scanned page is read even if Windows has no text recognition for the languages of the PC.
+- "Start with Windows" follows the app when it is installed.
+- Looking for updates once a day tries again later if there was no internet, and says so in plain words.
+
 ## 0.6.1, 2026-12-28
 
 - Looking for a new version works. In 0.6.0 it could not connect to GitHub.

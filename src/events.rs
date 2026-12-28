@@ -33,6 +33,8 @@ pub enum Event {
     Written { path: PathBuf, name: String },
     /// It could not be written. `asked` is whether the user wanted it just now.
     NotWritten { path: PathBuf, name: String, text: String, asked: bool },
+    /// Too little was said for a language model to write notes from it.
+    TooShort { path: PathBuf },
     /// This many recordings still miss something that is written in the background.
     Waiting { left: usize },
     /// A model was tried out. `grade` is from 0 to 100.

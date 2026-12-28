@@ -435,6 +435,13 @@ fn planned(style: Style) -> &'static [&'static str] {
 /// The notes themselves, among the names of what is missing.
 pub const NOTES: &str = "notes";
 
+/// Whether enough was said for a model to write notes from. One that cannot be read counts as long
+/// enough, so that the reason is told later.
+pub fn is_long_enough(root: &Path, note: &Path) -> bool {
+    let transcript = transcript_of(root, note).and_then(|t| session::read_transcript(&t));
+    transcript.map_or(true, |t| study::is_enough(&t.segments))
+}
+
 /// The notes that miss something, newest first, and what. Notes that the user edited are left as
 /// they are, and other documents are made from the notes of a model, not from the plain ones.
 pub fn missing(root: &Path) -> Vec<(PathBuf, Vec<&'static str>)> {
@@ -494,7 +501,16 @@ fn change_documents<T>(
     let _one_at_a_time = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let place = documents_place(root, note)?;
     std::fs::create_dir_all(place.parent().unwrap_or(root))?;
-    let mut all = documents(root, note);
+    // What cannot be read must not be taken for nothing and written over: it holds the user's marks.
+    let mut all = match std::fs::read_to_string(&place) {
+        Ok(text) => serde_json::from_str(&text).or_else(|e| {
+            tracing::error!("{} is damaged, so it is put aside: {e}", place.display());
+            std::fs::rename(&place, place.with_extension("damaged.json")).map(|()| Default::default())
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("Cannot open {}", place.display()))?;
     let changed = change(&mut all);
     exporter::save(&place, &serde_json::to_string(&all)?)?;
     Ok(changed)
@@ -855,6 +871,14 @@ mod tests {
         std::fs::write(note.with_extension("pdf"), "%PDF").unwrap();
         let moved = relocate(&cfg.output_dir, &note, "Books", "Trees").unwrap();
         assert!(original_of(&moved).unwrap().ends_with("Books/Trees.pdf"));
+        // Marks that cannot be read are never replaced by nothing.
+        let place = documents_place(&cfg.output_dir, &moved).unwrap();
+        std::fs::write(&place, "{ damaged").unwrap();
+        keep(&cfg.output_dir, &moved, "star", &true.into()).unwrap();
+        assert_eq!(std::fs::read_to_string(place.with_extension("damaged.json")).unwrap(), "{ damaged");
+        std::fs::remove_file(&place).unwrap();
+        std::fs::create_dir(&place).unwrap();
+        assert!(keep(&cfg.output_dir, &moved, "star", &true.into()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
