@@ -1,0 +1,40 @@
+# Joins an exe that was uploaded to a release in pieces (part-00, part-01, ...), for connections
+# that do not manage 200 MB in one go. The exe is only published if it has the expected checksum.
+name: Join release files
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release that holds the pieces
+        required: true
+      sha256:
+        description: SHA-256 of the whole exe
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      SHA256: ${{ inputs.sha256 }}
+    steps:
+      - name: Join and check
+        run: |
+          gh release download "$TAG" --pattern 'part-*' --dir parts
+          cat parts/part-* > LectureNexus.exe
+          echo "$SHA256 *LectureNexus.exe" | sha256sum --check --strict
+          cp LectureNexus.exe LectureNexus-Setup.exe
+      - name: Publish
+        run: gh release upload "$TAG" LectureNexus-Setup.exe LectureNexus.exe --clobber
+      - name: Remove the pieces
+        run: |
+          for part in parts/part-*; do
+            gh release delete-asset "$TAG" "$(basename "$part")" --yes
+          done
