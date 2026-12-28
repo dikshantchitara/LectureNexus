@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.1, 2026-12-28
+
+- Looking for a new version works. In 0.6.0 it could not connect to GitHub.
+
 ## 0.6.0, 2026-12-28
 
 - Meetings tell speakers apart by their voices, and speakers can be given names.

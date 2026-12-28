@@ -65,7 +65,7 @@ impl Notion {
 
     fn with_base(base: &str, token: String, parent: &str, data_dir: &Path) -> Result<Self> {
         Ok(Self {
-            agent: super::https_agent(Duration::from_secs(30)),
+            agent: super::https_agent(Some(Duration::from_secs(30))),
             base: base.to_owned(),
             token,
             parent: page_id(parent).context("This does not look like a Notion page link")?,

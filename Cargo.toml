@@ -1,6 +1,6 @@
 [package]
 name = "lecturenexus"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Turns lectures, meetings and recordings into notes, on this PC"
 license = "MIT"

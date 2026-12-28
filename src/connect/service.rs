@@ -271,7 +271,7 @@ impl Client {
         patience: u64,
     ) -> Result<Self> {
         Ok(Self {
-            agent: super::https_agent(Duration::from_secs(patience)),
+            agent: super::https_agent(Some(Duration::from_secs(patience))),
             service,
             base: if service.id == CUSTOM { clean_url(url)? } else { service.url.to_owned() },
             keys,

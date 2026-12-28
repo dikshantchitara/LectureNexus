@@ -21,14 +21,14 @@ fn find_json(text: &str) -> Result<Value> {
 }
 
 /// Uses the TLS and the certificates that come with Windows. Statuses are for the caller to judge.
-fn https_agent(timeout: Duration) -> ureq::Agent {
+pub fn https_agent(timeout: Option<Duration>) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_global(Some(timeout))
+        .timeout_global(timeout)
         .http_status_as_error(false)
         .build()
         .into()

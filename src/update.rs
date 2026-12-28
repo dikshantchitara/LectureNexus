@@ -1,6 +1,7 @@
 //! Looks for a new version, fetches it and puts it in the place of this one. Only ever on request of
 //! the user, or once a day if they want that, and never installed without a question.
 
+use crate::connect::https_agent;
 use crate::install;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -29,8 +30,8 @@ pub struct Release {
     digest: String,
 }
 
-fn agent(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(timeout).http_status_as_error(false).user_agent("LectureNexus").build().into()
+fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    https_agent(timeout).get(url).header("User-Agent", "LectureNexus").call()
 }
 
 /// What comes over an open line could be changed on the way.
@@ -47,15 +48,18 @@ fn numbers(version: &str) -> Option<[u64; 3]> {
 
 /// The newest version, if it is newer than this one.
 pub fn check(address: &str) -> Result<Option<Release>> {
+    newer(&latest(address)?, env!("CARGO_PKG_VERSION"))
+}
+
+fn latest(address: &str) -> Result<Value> {
     ensure!(is_safe(address), "The address for updates must begin with https://");
-    let mut response = agent(Some(Duration::from_secs(20))).get(address).call().context("The server for updates does not answer")?;
+    let mut response = get(address, Some(Duration::from_secs(20))).context("The server for updates does not answer")?;
     match response.status().as_u16() {
         200 => {}
         404 => bail!("No version is published there yet"),
         code => bail!("The server for updates answers with error {code}"),
     }
-    let found = response.body_mut().read_json().context("The answer of the server cannot be read")?;
-    newer(&found, env!("CARGO_PKG_VERSION"))
+    response.body_mut().read_json().context("The answer of the server cannot be read")
 }
 
 fn newer(found: &Value, than: &str) -> Result<Option<Release>> {
@@ -88,7 +92,7 @@ pub fn fetch(release: &Release, folder: &Path, progress: &dyn Fn(u64)) -> Result
 
 fn fetch_to(place: &Path, release: &Release, progress: &dyn Fn(u64)) -> Result<()> {
     let mut file = std::fs::File::create(place).with_context(|| format!("Cannot write {}", place.display()))?;
-    let mut response = agent(None).get(&release.url).call().context("Cannot start the download")?;
+    let mut response = get(&release.url, None).context("Cannot start the download")?;
     ensure!(response.status() == 200, "The server answers with error {}", response.status().as_u16());
     // One byte more shows that the file is too large.
     let mut body = response.body_mut().with_config().limit(release.size + 1).reader();
@@ -152,6 +156,16 @@ mod tests {
         unsure["assets"][0]["digest"] = Value::Null;
         assert!(newer(&unsure, "0.9.9").is_err());
         assert!(check("http://example.com").is_err());
+    }
+
+    #[test]
+    #[ignore = "fetches the published version from GitHub"]
+    fn the_published_version_can_be_fetched() {
+        let new = newer(&latest("https://api.github.com/repos/dikshantchitara/LectureNexus/releases/latest").unwrap(), "0.0.1").unwrap().unwrap();
+        let folder = std::env::temp_dir().join(format!("lecturenexus-published-{}", std::process::id()));
+        let place = fetch(&new, &folder, &|_| {}).unwrap();
+        assert_eq!(std::fs::metadata(place).unwrap().len(), new.size);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
