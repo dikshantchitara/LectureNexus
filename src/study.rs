@@ -267,7 +267,7 @@ fn maybe<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
 }
 
 /// Writes notes from a transcript. `about` is the title and such, which helps with misheard names.
-/// `progress` gets the parts done and their number. Returns the notes with the model's name.
+/// `progress` gets the steps done and their number. Returns the notes with the model's name.
 pub fn make(
     writer: &Writer,
     cfg: &ExamNotes,
@@ -277,26 +277,28 @@ pub fn make(
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(Guide, String)> {
     let parts = split(transcript);
-    let words: usize = transcript.iter().map(|s| s.text.split_whitespace().count()).sum();
-    ensure!(words >= MIN_WORDS, "There is too little speech in this recording for such notes");
+    ensure!(is_enough(transcript), "There is too little speech in this recording for such notes");
 
     let task = task(style, cfg);
     let next = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
+    // Each part is written, and then checked. Several parts need one overview.
+    let steps = parts.len() * if is_checked(writer, cfg) { 2 } else { 1 } + usize::from(parts.len() > 1);
+    let step = || progress((finished.fetch_add(1, Ordering::Relaxed) + 1).min(steps), steps);
     let done: Vec<OnceLock<(Guide, String)>> = parts.iter().map(|_| OnceLock::new()).collect();
     let failed = Mutex::new(None);
-    progress(0, parts.len());
+    progress(0, steps);
     std::thread::scope(|scope| {
         for _ in 0..WORKERS.min(parts.len()) {
             scope.spawn(|| {
                 while failed.lock().unwrap().is_none() {
                     let n = next.fetch_add(1, Ordering::Relaxed);
                     let Some(part) = parts.get(n) else { return };
-                    match write_part(writer, cfg, &task, &format!("{about}\n{part}")) {
+                    match write_part(writer, cfg, &task, &format!("{about}\n{part}"), &step) {
                         Ok(guide) => drop(done[n].set(guide)),
                         Err(e) => *failed.lock().unwrap() = Some(e),
                     }
-                    progress(finished.fetch_add(1, Ordering::Relaxed) + 1, parts.len());
+                    step();
                 }
             });
         }
@@ -339,11 +341,22 @@ pub fn make(
     Ok((whole, model))
 }
 
-/// Has one part written, and checked if the user wants that.
-fn write_part(writer: &Writer, cfg: &ExamNotes, task: &str, part: &str) -> Result<(Guide, String)> {
+/// Small models on this PC make drafts worse by checking them.
+fn is_checked(writer: &Writer, cfg: &ExamNotes) -> bool {
+    cfg.double_check && !writer.is_local()
+}
+
+/// Has one part written, and checked if the user wants that. `step` is called in between.
+fn write_part(
+    writer: &Writer,
+    cfg: &ExamNotes,
+    task: &str,
+    part: &str,
+    step: &(dyn Fn() + Sync),
+) -> Result<(Guide, String)> {
     let (draft, model) = writer.ask(task, part, ANSWER_TOKENS)?;
-    // Small models on this PC make drafts worse by checking them.
-    if cfg.double_check && !writer.is_local() {
+    if is_checked(writer, cfg) {
+        step();
         let user = format!("{part}\n\nThe draft:\n{draft}");
         match writer.ask(&format!("{task}\n\n{REVIEW}"), &user, ANSWER_TOKENS) {
             Ok((better, by)) => match serde_json::from_value::<Guide>(better) {
@@ -605,6 +618,11 @@ impl Guide {
     }
 }
 
+/// Whether there is something to write notes from.
+pub fn is_enough(transcript: &[Segment]) -> bool {
+    transcript.iter().map(|s| s.text.split_whitespace().count()).sum::<usize>() >= MIN_WORDS
+}
+
 /// Whether a note was written by a language model.
 pub fn is_written_by_model(markdown: &str) -> bool {
     let head = markdown.split("\n## ").next().unwrap_or_default();
@@ -745,6 +763,7 @@ mod tests {
             model: "m",
             skipped: 0.0,
             marks: &[],
+            pages: 0,
         }
     }
 

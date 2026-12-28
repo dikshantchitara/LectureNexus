@@ -35,6 +35,12 @@ impl AudioChunk {
         (others + me > 0.0).then_some(if me > others { "Me" } else { "Others" })
     }
 
+    /// The samples between two times in this chunk.
+    pub fn part(&self, from: f64, to: f64) -> &[f32] {
+        let at = |t: f64| ((t.max(0.0) * RATE as f64) as usize).min(self.samples.len());
+        &self.samples[at(from).min(at(to))..at(to)]
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.samples.len() as f64 / RATE as f64
     }

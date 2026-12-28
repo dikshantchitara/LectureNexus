@@ -2,6 +2,7 @@ use crate::config::Style;
 use crate::media::Video;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use regex::Regex;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,8 @@ const TITLE: &str = "# Title: ";
 const AUTHOR: &str = "# From: ";
 const KIND: &str = "# Kind: ";
 const MARK: &str = "# Mark: ";
+const VOICE: &str = "# Voice: ";
+const PAGES: &str = "# Pages: ";
 /// Where raw transcripts live inside the notes folder.
 pub const TRANSCRIPTS: &str = "transcripts";
 
@@ -58,8 +61,10 @@ pub struct Session {
     offset: f64,
     /// The last words added, to spot text repeated by overlapping chunks.
     tail: String,
+    /// Everyone who was heard, in the order of their first words.
+    pub voices: Vec<String>,
     /// Who spoke last, if that is known.
-    speaker: Option<&'static str>,
+    speaker: Option<String>,
     backup: File,
 }
 
@@ -91,6 +96,7 @@ impl Session {
             session.started = earlier.started;
             session.segments = earlier.segments;
             session.marks = earlier.marks;
+            session.voices = earlier.voices;
         }
         session.offset = session.end() - clock;
         Ok(session)
@@ -154,6 +160,7 @@ impl Session {
             root: root.to_owned(),
             offset: 0.0,
             tail: String::new(),
+            voices: Vec::new(),
             speaker: None,
             backup,
         })
@@ -179,6 +186,11 @@ impl Session {
         writeln!(self.backup, "{MARK}{at:.2}").context("Cannot write the transcript backup")
     }
 
+    /// Notes that this is a document with so many pages, and no recording.
+    pub fn set_pages(&mut self, pages: usize) -> Result<()> {
+        writeln!(self.backup, "{PAGES}{pages}").context("Cannot write the text of the document")
+    }
+
     pub fn end(&self) -> f64 {
         self.segments.iter().fold(0.0, |end, s| s.end.max(end))
     }
@@ -192,7 +204,7 @@ impl Session {
         mut new: Vec<Segment>,
         overlaps: bool,
         on_video_clock: bool,
-        speaker: impl Fn(&Segment) -> Option<&'static str>,
+        mut speaker: impl FnMut(&Segment) -> Option<String>,
     ) -> Result<Vec<Segment>> {
         if overlaps {
             let tail: Vec<&str> = self.tail.split_whitespace().collect();
@@ -203,8 +215,12 @@ impl Session {
         }
         for s in &mut new {
             let who = speaker(s);
-            if let Some(name) = who.filter(|_| who != self.speaker) {
+            if let Some(name) = who.as_ref().filter(|_| who != self.speaker) {
                 s.text = format!("{name}: {}", s.text);
+                if !self.voices.contains(name) {
+                    self.voices.push(name.clone());
+                    writeln!(self.backup, "{VOICE}{name}").context("Cannot write the transcript backup")?;
+                }
                 self.speaker = who;
             }
             if !on_video_clock {
@@ -321,6 +337,11 @@ pub struct Transcript {
     pub style: Style,
     pub segments: Vec<Segment>,
     pub marks: Vec<f64>,
+    /// Everyone who was heard, in the order of their first words. Two can have the same name, if one
+    /// person was taken for two.
+    pub voices: Vec<String>,
+    /// For a document, how many pages it has. For a recording 0.
+    pub pages: usize,
 }
 
 /// Reads a backup file, to continue a video or to rebuild notes.
@@ -345,13 +366,53 @@ pub fn read_transcript(path: &Path) -> Result<Transcript> {
     }
     ensure!(!segments.is_empty(), "The transcript is empty");
     let marks = text.lines().filter_map(|l| l.strip_prefix(MARK)?.parse().ok()).collect();
-    Ok(Transcript { started, video, style, segments, marks })
+    let mut voices: Vec<String> = text.lines().filter_map(|l| l.strip_prefix(VOICE)).map(str::to_owned).collect();
+    // Older versions only told the microphone from the PC, and did not list them.
+    for name in ["Me", "Others"] {
+        let speaks = |s: &Segment| s.text.split_once(": ").is_some_and(|(who, _)| who == name);
+        if !voices.iter().any(|v| v == name) && segments.iter().any(speaks) {
+            voices.push(name.to_owned());
+        }
+    }
+    let pages = text.lines().find_map(|l| l.strip_prefix(PAGES)?.parse().ok()).unwrap_or(0);
+    Ok(Transcript { started, video, style, segments, marks, voices, pages })
 }
 
 fn parse_segment(line: &str) -> Option<Segment> {
     let (times, text) = line.strip_prefix('[')?.split_once("] ")?;
     let (start, end) = times.split_once(" --> ")?;
     Some(Segment { start: start.parse().ok()?, end: end.parse().ok()?, text: text.to_owned() })
+}
+
+/// Gives voices other names in anything that the app wrote about a recording. "Speaker 1" is changed
+/// wherever it stands. Any other name can be a word too, so it is only changed before a colon.
+pub fn rename_voices(text: &str, names: &[(String, String)]) -> Result<String> {
+    let numbered = |name: &str| {
+        name.strip_prefix("Speaker ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let names: Vec<_> = names.iter().filter(|(old, new)| old != new).collect();
+    if names.is_empty() {
+        return Ok(text.to_owned());
+    }
+    // In one go, so that two can swap their names.
+    let any: Vec<String> = names
+        .iter()
+        .map(|(old, _)| regex::escape(old) + if numbered(old) { r"\b" } else { r"\*{0,2}:" })
+        .collect();
+    let any = Regex::new(&format!(r"\b(?:{})", any.join("|")))?;
+    let line = |line: &str| {
+        if let Some(name) = line.strip_prefix(VOICE) {
+            let new = names.iter().find(|(old, _)| old == name).map_or(name, |(_, new)| new);
+            return format!("{VOICE}{new}");
+        }
+        let change = |found: &regex::Captures| {
+            let old = found[0].trim_end_matches([':', '*']);
+            let new = names.iter().find(|(name, _)| name == old).map_or(old, |(_, new)| new);
+            format!("{new}{}", &found[0][old.len()..])
+        };
+        any.replace_all(line, change).into_owned()
+    };
+    Ok(text.split('\n').map(line).collect::<Vec<_>>().join("\n"))
 }
 
 /// Removes words from the front of `segments` that repeat the end of `tail`.
@@ -426,6 +487,25 @@ mod tests {
         for own in ["Trees", "2026-12-28_09-30", "2026-12-28_09-30_", "ééééééééé notes", ""] {
             assert_eq!(title_of(own), own);
         }
+    }
+
+    #[test]
+    fn voices_are_written_down_and_renamed() {
+        let dir = temp_dir("voices");
+        let mut session = Session::open(&dir, None, Style::Meeting, Local::now(), 0.0).unwrap();
+        let who = |s: &Segment| Some(["Speaker 1", "Speaker 10"][s.start as usize % 2].to_owned());
+        session.append(vec![seg(0.0, 1.0, "Hi."), seg(1.0, 2.0, "Hello."), seg(3.0, 4.0, "So.")], false, false, who).unwrap();
+        assert_eq!(session.segments[1].text, "Speaker 10: Hello.");
+        assert_eq!(session.segments[2].text, "So.", "the same person goes on");
+        let text = std::fs::read_to_string(std::fs::read_dir(dir.join("transcripts/Meetings")).unwrap().next().unwrap().unwrap().path()).unwrap();
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let named = rename_voices(&text, &[pair("Speaker 1", "Will"), pair("Speaker 10", "Speaker 1")]).unwrap();
+        assert!(named.contains("# Voice: Will\n") && named.contains("] Will: Hi.") && named.contains("] Speaker 1: Hello."), "{named}");
+        // A name that is a word too.
+        let note = "- **Will**: Will you send it?\n- `[00:01]` Will: yes, Will";
+        assert_eq!(rename_voices(note, &[pair("Will", "Asha")]).unwrap(), "- **Asha**: Will you send it?\n- `[00:01]` Asha: yes, Will");
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -7,21 +7,27 @@
   <meta name="description" content="Records lectures and meetings as notes and videos.">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
+  <script src="tools.js" defer></script>
 </head>
 <body>
   <header class="bar">
     <a class="name" href="#record">LectureNexus</a>
-    <nav aria-label="Main">
-      <a href="#record">Record</a>
-      <a href="#notes">Library</a>
-      <a href="#ai">AI keys</a>
-      <a href="#connect">Connect</a>
-      <a href="#settings">Settings</a>
-      <a href="#log">Log</a>
-      <svg class="nav-line" aria-hidden="true" viewBox="0 0 100 8" preserveAspectRatio="none"><path pathLength="1" d="M2 5 C 30 2, 65 7, 98 3"/></svg>
-    </nav>
-    <a class="now" href="#record" hidden><span class="now-state"></span> <span class="now-time"></span></a>
+    <button id="quick-open" class="quick-open"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M10.5 4 A6.5 6.5 0 1 0 10.5 17 A6.5 6.5 0 1 0 10.5 4"/><path pathLength="1" d="M15.3 15.3 L20 20"/></svg><span>Search or jump to anything</span><kbd>Ctrl K</kbd></button>
+    <a class="now" href="#record" hidden><span class="now-dot"></span><span class="now-state"></span> <span class="now-time"></span></a>
+    <button id="bell" class="icon-button" popovertarget="notices" aria-label="Notifications"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M6 16.5 V11 A6 6 0 0 1 18 11 V16.5 L19.5 18.5 H4.5 Z"/><path pathLength="1" d="M10 21 H14"/></svg><b id="unseen" hidden></b></button>
   </header>
+
+  <nav class="rail" aria-label="Main">
+    <svg class="nav-line" aria-hidden="true" viewBox="0 0 8 44" preserveAspectRatio="none"><path pathLength="1" d="M4 3 C 6 14, 2 28, 4 41"/></svg>
+    <a href="#record"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M12 4 A8 8 0 1 0 12 20 A8 8 0 1 0 12 4"/><path pathLength="1" d="M12 9 A3 3 0 1 0 12 15 A3 3 0 1 0 12 9"/></svg><span>Record</span></a>
+    <a href="#notes"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M4.5 4.5 H8.5 V19.5 H4.5 Z"/><path pathLength="1" d="M8.5 4.5 H12.5 V19.5 H8.5 Z"/><path pathLength="1" d="M14.5 5.5 L18.2 4.6 L20.8 18.6 L17 19.5 Z"/></svg><span>Library</span></a>
+    <a href="#revise"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M4 8 H16 V20 H4 Z"/><path pathLength="1" d="M8 8 V4 H20 V16 H16"/><path pathLength="1" d="M7.5 14 L9.5 16 L13 12"/></svg><span>Revise</span></a>
+    <span class="spacer"></span>
+    <a href="#ai"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M12 3.5 L13.8 10.2 L20.5 12 L13.8 13.8 L12 20.5 L10.2 13.8 L3.5 12 L10.2 10.2 Z"/></svg><span>AI keys</span></a>
+    <a href="#connect"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M9.5 14.5 L14.5 9.5"/><path pathLength="1" d="M11 7 L13.5 4.5 A4.2 4.2 0 0 1 19.5 10.5 L17 13"/><path pathLength="1" d="M13 17 L10.5 19.5 A4.2 4.2 0 0 1 4.5 13.5 L7 11"/></svg><span>Connect</span></a>
+    <a href="#settings"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M4 7 H13"/><path pathLength="1" d="M17 7 H20"/><path pathLength="1" d="M15 5 A2 2 0 1 0 15 9 A2 2 0 1 0 15 5"/><path pathLength="1" d="M4 17 H7"/><path pathLength="1" d="M11 17 H20"/><path pathLength="1" d="M9 15 A2 2 0 1 0 9 19 A2 2 0 1 0 9 15"/></svg><span>Settings</span></a>
+    <a href="#log"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path pathLength="1" d="M5 6 H19"/><path pathLength="1" d="M5 12 H19"/><path pathLength="1" d="M5 18 H13"/></svg><span>Log</span></a>
+  </nav>
 
   <main>
     <section id="record" aria-labelledby="record-title">
@@ -43,7 +49,6 @@
           <button id="start" class="primary start">Start recording</button>
           <svg class="ring" aria-hidden="true" viewBox="0 0 320 130"><path pathLength="1" d="M52 24 C 120 2, 300 0, 308 62 C 314 118, 190 128, 120 124 C 40 120, 6 98, 12 60 C 18 26, 90 8, 190 10"/></svg>
         </div>
-
         <div class="controls">
           <div class="setup">
             <fieldset id="kind" class="choice"><legend>This is a</legend>
@@ -63,6 +68,12 @@
                 <option value="both">This PC and my microphone</option>
                 <option value="mic">Only my microphone</option>
               </select></label>
+            <label class="check auto"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
+            <p id="consent" class="quiet" hidden>Tell everyone in the call that you record it. In many places the law asks for that.</p>
+            <div class="import">
+              <button id="import">Make notes from a file</button>
+              <p class="quiet">Audio, video, PDF, Word or PowerPoint</p>
+            </div>
           </div>
           <div class="buttons live-only">
             <button id="pause">Pause</button>
@@ -74,12 +85,6 @@
         </div>
       </div>
 
-      <p id="consent" class="quiet idle-only" hidden>Tell everyone in the call that you record it. In many places the law asks for that.</p>
-      <label class="check auto"><input type="checkbox" data-setting="auto_record"> Start and finish by itself when a video plays</label>
-      <div class="import idle-only">
-        <button id="import">Make notes from a file</button>
-        <p class="quiet">Any audio or video recording on this PC</p>
-      </div>
       <div id="importing" class="importing" role="status" hidden>
         <p id="import-name"></p>
         <progress id="import-progress" max="100" aria-label="File progress"></progress>
@@ -114,27 +119,48 @@
     </section>
 
     <section id="notes" aria-label="Library" hidden>
-      <div class="shelf">
+      <aside class="shelf" aria-label="Folders">
         <label class="search"><span class="sr">Search the library</span><input id="search" type="search" placeholder="Search titles and every word" autocomplete="off" spellcheck="false"></label>
-        <div class="buttons small">
-          <button id="ask-all">Ask all notes</button>
-          <button id="study-all" hidden>AI notes for all</button>
-          <button id="fold">Close all</button>
-          <button id="browse">Open in Explorer</button>
-        </div>
+        <a id="home" class="place" href="#notes">All recordings</a>
+        <fieldset id="shelves" class="choice shelves"><legend class="sr">Show</legend>
+          <label><input type="radio" name="shelf" value="notes" checked><span>Documents <small></small></span></label>
+          <label><input type="radio" name="shelf" value="video"><span>Videos <small></small></span></label>
+        </fieldset>
         <div id="library" class="tree"></div>
-      </div>
+        <div class="shelf-foot">
+          <p id="background" class="quiet studying" role="status" hidden><span></span></p>
+          <button id="add-files">Add files</button>
+          <button id="fold">Close all folders</button>
+          <button id="browse">Show in Explorer</button>
+        </div>
+      </aside>
       <article id="reader" class="reader" tabindex="-1"></article>
+      <div id="aloud" class="aloud-bar" role="region" aria-label="Reading aloud" hidden></div>
+    </section>
+
+    <section id="revise" aria-labelledby="revise-title" hidden>
+      <div class="view-head">
+        <div><h1 id="revise-title">Revise</h1>
+        <p class="lead">Cards from your notes and quizzes. What you know comes back later, what you forgot comes back now.</p></div>
+        <label class="from-where"><span>Cards from</span><select id="revise-from"></select></label>
+      </div>
+      <div id="revise-board" aria-live="polite"></div>
     </section>
 
     <section id="ai" aria-labelledby="ai-title" hidden>
       <h1 id="ai-title">Who writes your notes</h1>
       <p class="lead" id="ai-chain"></p>
 
+      <section class="group">
+        <h2>Who writes first</h2>
+        <div class="rows">
       <label class="row"><span>Write with<small>If it cannot help, the next one takes over by itself</small></span>
         <select id="ai-service"></select></label>
-
-      <h2>Add a key</h2>
+        </div>
+      </section>
+      <section class="group">
+        <h2>Add a key</h2>
+        <div class="rows">
       <form id="key-form">
         <div class="pick">
           <label>Service<select id="key-service"></select></label>
@@ -148,15 +174,20 @@
       </form>
       <ul id="trials" class="trials" aria-live="polite"></ul>
       <p class="answer" id="key-answer" role="status"></p>
-
+        </div>
+      </section>
       <div id="services"></div>
-
-      <h2>On this PC</h2>
+      <section class="group">
+        <h2>On this PC</h2>
+        <div class="rows">
       <p id="local-state"></p>
       <div class="buttons"><button id="local-get">Download the model, 3.3 GB</button><button id="local-page">Get Ollama</button></div>
       <progress id="local-progress" max="100" hidden aria-label="Download"></progress>
-
-      <h2>How to write</h2>
+        </div>
+      </section>
+      <section class="group">
+        <h2>How to write</h2>
+        <div class="rows">
       <label class="row"><span>Language of the notes</span>
         <select data-setting="exam_notes.language">
           <option value="english">Simple English</option>
@@ -170,8 +201,10 @@
           <option value="normal">Normal</option>
           <option value="full">Full, with every detail</option>
         </select></label>
-      <label class="check"><input type="checkbox" data-setting="exam_notes.auto_write"> Write them after every recording</label>
+      <label class="check"><input type="checkbox" data-setting="exam_notes.auto_write"> Write notes, cheat sheet and quiz in the background, also for older recordings</label>
       <label class="check"><input type="checkbox" data-setting="exam_notes.double_check"> Check online notes against the recording, which takes twice as long</label>
+        </div>
+      </section>
     </section>
 
     <section id="connect" aria-labelledby="connect-title" hidden>
@@ -223,12 +256,17 @@
     <section id="settings" aria-labelledby="settings-title" hidden>
       <h1 id="settings-title">Settings</h1>
       <p class="lead">Changes are saved as you make them. <span id="settings-saved" role="status"></span></p>
-
-      <h2>AI services</h2>
+      <section class="group">
+        <h2>AI services</h2>
+        <div class="rows">
       <div class="row"><span>Keys and models<small>NVIDIA, OpenAI, Gemini, Claude and others, with backup keys</small></span><a class="button" href="#ai">Add or change keys</a></div>
-
-      <h2>Recording</h2>
+        </div>
+      </section>
+      <section class="group">
+        <h2>Recording</h2>
+        <div class="rows">
       <label class="check"><input type="checkbox" data-setting="follow_video"> Start a new note for each video, named after it</label>
+      <label class="check"><input type="checkbox" data-setting="speakers"> Tell the voices in a meeting apart, as Speaker 1, Speaker 2 and so on</label>
       <label class="row"><span>Video quality<small>The most that an hour can take. Still pictures take far less</small></span>
         <select data-setting="quality">
           <option value="small">Small, 0.7 GB an hour</option>
@@ -255,22 +293,48 @@
           <option value="2">Little</option>
           <option value="6">A lot, fast</option>
         </select></label>
-
-      <h2>Notes without AI</h2>
+        </div>
+      </section>
+      <section class="group">
+        <h2>Notifications</h2>
+        <div class="rows">
+      <label class="check"><input type="checkbox" data-setting="notifications"> Windows tells me when the app or a recording starts and stops, and when notes are ready</label>
+      <label class="check"><input type="checkbox" data-setting="reminders"> Once a day, tell me when cards that I learned are due again</label>
+      <p class="quiet">They make no sound, because a recording would hear it. The bell keeps all of them.</p>
+        </div>
+      </section>
+      <section class="group">
+        <h2>This app</h2>
+        <div class="rows">
+      <div class="row"><span>On this PC<small>Adds shortcuts. Your notes stay if you remove it</small></span><button id="install">Install</button><span id="installed" hidden>Installed</span></div>
+      <label class="check"><input type="checkbox" id="sign-in"> Start with Windows, near the clock</label>
+      <div class="row"><span>Version <span id="version"></span><small>Asks GitHub, and sends nothing about you or your notes</small></span><button id="check-update">Look for a new version</button></div>
+      <div id="update" class="block" role="status"></div>
+      <label class="check"><input type="checkbox" data-setting="updates"> Look once a day and tell me</label>
+        </div>
+      </section>
+      <section class="group">
+        <h2>Notes without AI</h2>
+        <div class="rows">
       <label class="row"><span>How much to keep</span>
         <select data-setting="summary_ratio">
           <option value="0.15">The most important lines</option>
           <option value="0.27">A good overview</option>
           <option value="0.45">Most of it</option>
         </select></label>
-
-      <h2>Shortcuts</h2>
+        </div>
+      </section>
+      <section class="group">
+        <h2>Shortcuts</h2>
+        <div class="rows">
       <p class="quiet">They work while another program is in front. Select one and press the new keys.</p>
       <div class="row"><span>Start or resume</span><button class="keys" data-hotkey="start"></button></div>
       <div class="row"><span>Pause</span><button class="keys" data-hotkey="pause"></button></div>
       <div class="row"><span>Save now<small>While paused, finishes the recording</small></span><button class="keys" data-hotkey="export"></button></div>
+      <div class="row"><span>Open the window<small>Also when the app is only near the clock</small></span><button class="keys" data-hotkey="open"></button></div>
       <div class="row"><span>Mark this moment<small>What was just said gets its own place in the notes</small></span><button class="keys" data-hotkey="mark"></button></div>
-
+        </div>
+      </section>
       <details class="advanced">
         <summary>Advanced</summary>
         <h2>Speech models</h2>
@@ -286,7 +350,6 @@
         <label class="block">Tasks in meetings<textarea rows="5" spellcheck="false" data-setting="cues.action"></textarea></label>
         <label class="block">Decisions in meetings<textarea rows="5" spellcheck="false" data-setting="cues.decision"></textarea></label>
       </details>
-      <p class="quiet" id="version"></p>
     </section>
 
     <section id="log" aria-labelledby="log-title" hidden>
@@ -306,10 +369,26 @@
   <dialog id="targets" class="targets" aria-labelledby="targets-title">
     <h2 id="targets-title">What should the video show?</h2>
     <div id="target-list" class="target-list"></div>
-    <p class="quiet">For one browser tab, drag it out of its window first and choose its own window here. A window is recorded even while others cover it, but not while it is minimised.</p>
+    <section id="tabs" hidden>
+      <h3>Other browser tabs</h3>
+      <div id="tab-list" class="tab-list"></div>
+    </section>
+    <p class="quiet">The video shows the whole browser window, with whichever tab is in front. Don’t minimise the window while it is recorded.</p>
     <form method="dialog"><button>Close</button></form>
   </dialog>
 
+  <dialog id="panel" class="targets panel" aria-labelledby="panel-title"></dialog>
+  <dialog id="quick" class="targets quick" aria-label="Search or jump to anything">
+    <input id="quick-text" type="search" role="combobox" aria-expanded="true" aria-controls="quick-list" placeholder="A recording, a page or an action" autocomplete="off" spellcheck="false">
+    <ul id="quick-list" role="listbox" aria-label="Results"></ul>
+  </dialog>
+  <aside id="notices" class="notices" popover aria-label="Notifications">
+    <header><h2>Notifications</h2><button id="clear-notices">Clear all</button></header>
+    <div id="working"></div>
+    <ol id="notice-list"></ol>
+  </aside>
+  <div id="picker" class="picker" role="toolbar" aria-label="Selected text" hidden></div>
+  <div id="said" class="toast" role="status" hidden></div>
   <div id="problem" class="problem" role="alert" hidden><p></p><button>Dismiss</button></div>
 </body>
 </html>

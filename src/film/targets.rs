@@ -4,6 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -18,6 +19,8 @@ const PW_RENDERFULLCONTENT: u32 = 2;
 const SMALL: (i32, i32) = (384, 240);
 /// Smaller windows are leftovers that nobody wants to record.
 const TOO_SMALL: i32 = 120;
+/// How long a minimised window may take to open.
+const OPENING: Duration = Duration::from_secs(3);
 
 /// A screen or window by its Windows handle. Screen 0 is the main one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,8 @@ impl Serialize for Target {
 pub struct Choice {
     pub id: Target,
     pub name: String,
+    /// There is no picture of it until it is opened.
+    pub minimised: bool,
 }
 
 impl Target {
@@ -73,6 +78,32 @@ impl Target {
             Self::Screen(0) => unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY).0 as isize },
             Self::Screen(id) | Self::Window(id) => id,
         }
+    }
+
+    /// Opens a minimised window behind the one in use, because Windows has no picture of it before.
+    pub fn open_up(self) -> Result<()> {
+        let Self::Window(id) = self else { return Ok(()) };
+        let window = HWND(id as _);
+        // SAFETY: plain Win32 calls. Windows checks the handles.
+        unsafe {
+            if !IsIconic(window).as_bool() {
+                return Ok(());
+            }
+            let front = GetForegroundWindow();
+            let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE);
+            let start = Instant::now();
+            while IsIconic(window).as_bool() {
+                ensure!(start.elapsed() < OPENING, "This window is minimised and does not open, open it yourself first");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Behind a window that is always on top it would stay on top too.
+            let style = WINDOW_EX_STYLE(GetWindowLongPtrW(front, GWL_EXSTYLE) as u32);
+            if !front.is_invalid() && !style.contains(WS_EX_TOPMOST) {
+                let only_order = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                let _ = SetWindowPos(window, Some(front), 0, 0, 0, 0, only_order);
+            }
+        }
+        Ok(())
     }
 
     /// A small picture of it as a BMP file.
@@ -90,6 +121,7 @@ impl Target {
                 }
                 Self::Window(id) => {
                     let window = HWND(id as _);
+                    ensure!(!IsIconic(window).as_bool(), "The window is minimised");
                     let mut place = RECT::default();
                     GetWindowRect(window, &mut place)?;
                     ensure!(!IsHungAppWindow(window).as_bool(), "The window does not answer");
@@ -121,7 +153,7 @@ pub fn list() -> Vec<Choice> {
                 (_, true) => "Main screen".to_owned(),
                 _ => format!("Screen {}", n + 1),
             };
-            found.push(Choice { id: Target::Screen(if *main { 0 } else { *id }), name });
+            found.push(Choice { id: Target::Screen(if *main { 0 } else { *id }), name, minimised: false });
         }
         let _ = EnumWindows(Some(add_window), LPARAM(&raw mut found as isize));
     }
@@ -146,8 +178,10 @@ unsafe extern "system" fn add_window(window: HWND, list: LPARAM) -> BOOL {
         let mut title = [0u16; 256];
         let length = GetWindowTextW(window, &mut title) as usize;
         let title = String::from_utf16_lossy(&title[..length]);
-        let mut place = RECT::default();
-        let _ = GetWindowRect(window, &mut place);
+        // The place it has when it is open, also for minimised ones.
+        let mut state = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let _ = GetWindowPlacement(window, &mut state);
+        let place = state.rcNormalPosition;
         let mut owner = 0;
         GetWindowThreadProcessId(window, Some(&mut owner));
         // Windows keeps closed store apps around, invisible.
@@ -155,10 +189,12 @@ unsafe extern "system" fn add_window(window: HWND, list: LPARAM) -> BOOL {
         let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
         let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
         let is_app = !style.contains(WS_EX_TOOLWINDOW) && GetWindow(window, GW_OWNER).is_err();
-        let is_open = IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() && cloaked == 0;
+        let is_open = IsWindowVisible(window).as_bool() && cloaked == 0;
         let is_large = place.right - place.left > TOO_SMALL && place.bottom - place.top > TOO_SMALL;
         if is_app && is_open && is_large && !title.trim().is_empty() && title != "Program Manager" && owner != GetCurrentProcessId() {
-            (*(list.0 as *mut Vec<Choice>)).push(Choice { id: Target::Window(window.0 as isize), name: title.trim().to_owned() });
+            let minimised = IsIconic(window).as_bool();
+            let choice = Choice { id: Target::Window(window.0 as isize), name: title.trim().to_owned(), minimised };
+            (*(list.0 as *mut Vec<Choice>)).push(choice);
         }
     }
     true.into()

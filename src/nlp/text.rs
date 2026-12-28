@@ -41,6 +41,14 @@ pub fn clean(text: &str) -> String {
     collapse_loops(&ARTIFACT.replace_all(text, " "))
 }
 
+/// "Speaker 1:" is no word that anybody said.
+pub fn without_speaker(text: &str) -> &str {
+    match text.strip_prefix("Speaker ").and_then(|t| t.split_once(": ")) {
+        Some((number, rest)) if number.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => text,
+    }
+}
+
 fn normalize(word: &str) -> String {
     word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }

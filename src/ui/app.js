@@ -31,7 +31,12 @@ const handlers = {
   lines: ({ lines }) => addLines(lines),
   levels: ({ values, total }) => voice.add(values, total),
   saved: lectureSaved,
-  studying: ({ path, on, percent }) => showStudying(on ? path : null, percent),
+  studying: ({ path, on, ...job }) => (on ? startJob(path, "notes", job) : endJob(path, "notes")),
+  making: ({ path, name, on, ...job }) => showMaking(path, name, on, job),
+  notices: ({ list }) => showNotices(list),
+  open: ({ path }) => (location.hash = noteLink(path)),
+  updating: ({ percent }) => showUpdating(percent),
+  waiting: ({ left }) => showWaiting(left),
   tested: showTrial,
   importing: showImport,
   downloading: ({ percent }) => showDownload(percent),
@@ -72,10 +77,16 @@ function clock(seconds) {
   return h ? `${h}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 
+/** Where something stands in the open note. The pages of a document are kept as minutes. */
+const pageOf = (at) => Math.floor(at / 60);
+const placeName = (at) => (note?.paged ? `p. ${pageOf(at)}` : clock(at));
+
 let ownProblem = false;
 let fading;
 function showProblem(text) {
   const banner = $("#problem");
+  // Whatever is outside an open dialog is covered by it.
+  if (text) ($("dialog[open]") ?? document.body).append(banner);
   // It covers a part of the page. While nothing is recorded, the log is enough after a while.
   clearTimeout(fading);
   if (text) fading = setTimeout(() => live.phase === "idle" && !banner.matches(":hover, :focus-within") && $("button", banner).click(), 15000);
@@ -97,14 +108,49 @@ $("#problem button").onclick = () => {
   ask("dismiss").catch(fail);
 };
 
+/** Says that something worked, for a moment. */
+let saying;
+function say(text) {
+  const box = $("#said");
+  box.textContent = text;
+  box.hidden = false;
+  clearTimeout(saying);
+  saying = setTimeout(() => (box.hidden = true), 3000);
+}
+
+/** Opens `list` under `opener`, with their right sides in line where there is room. */
+function popup(opener, list) {
+  list.popover = "auto";
+  opener.popoverTargetElement = list;
+  list.addEventListener("toggle", (e) => {
+    if (e.newState !== "open") return;
+    const at = opener.getBoundingClientRect();
+    list.style.top = `${at.bottom + 6}px`;
+    list.style.left = `${Math.max(12, Math.min(at.right - list.offsetWidth, innerWidth - list.offsetWidth - 12))}px`;
+  });
+  return make("div", { className: "opens-menu" }, opener, list);
+}
+
+/** A button that opens a list of actions. Each group is its name and its buttons. */
+function menu(label, ...groups) {
+  const list = make("div", { className: "menu" }, ...groups.filter(([, ...items]) => items.length).map(([name, ...items]) =>
+    make("div", { role: "group", "aria-label": name }, make("small", {}, name), ...items)));
+  // One that asks again before it acts stays open.
+  list.onclick = (e) => e.target.closest("button:not([data-stay])") && list.hidePopover();
+  return popup(make("button", { type: "button", className: "opens" }, label, drawing("", "0 0 18 18", "M4 7 L9 12 L14 7")), list);
+}
+
+/** Works while the button shows that it is busy. */
 async function busyButton(button, work) {
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   try {
     return await work();
   } catch (error) {
     fail(error);
   } finally {
     button.disabled = false;
+    button.removeAttribute("aria-busy");
   }
 }
 
@@ -127,6 +173,32 @@ function drawing(className, viewBox, ...lines) {
   return svg;
 }
 
+const GLYPHS = {
+  find: ["M10.5 4 A6.5 6.5 0 1 0 10.5 17 A6.5 6.5 0 1 0 10.5 4", "M15.3 15.3 L20 20"],
+  aloud: ["M4 9.5 H7.5 L12 5.5 V18.5 L7.5 14.5 H4 Z", "M15 9 A4.5 4.5 0 0 1 15 15", "M17.5 6.5 A8 8 0 0 1 17.5 17.5"],
+  look: ["M3.5 18 L8 6 L12.5 18", "M5 14 H11", "M14.5 18 L17.5 10 L20.5 18", "M15.5 15.5 H19.5"],
+  focus: ["M4 9 V4 H9", "M15 4 H20 V9", "M20 15 V20 H15", "M9 20 H4 V15"],
+  list: ["M4 5 H20 V19 H4 Z", "M9.5 5 V19"],
+  star: ["M12 4 L14.4 9.3 L20 9.9 L15.8 13.8 L17 19.5 L12 16.6 L7 19.5 L8.2 13.8 L4 9.9 L9.6 9.3 Z"],
+  close: ["M6 6 L18 18", "M18 6 L6 18"],
+  up: ["M6 14.5 L12 8.5 L18 14.5"],
+  down: ["M6 9.5 L12 15.5 L18 9.5"],
+  back: ["M18 6 L9 12 L18 18 Z", "M6 6 V18"],
+  next: ["M6 6 L15 12 L6 18 Z", "M18 6 V18"],
+  play: ["M8 5 L19 12 L8 19 Z"],
+  pause: ["M8.5 5.5 V18.5", "M15.5 5.5 V18.5"],
+  done: ["M5 12.5 L10 17.5 L19.5 6.5"],
+  info: ["M12 11 V17", "M12 7 V7.2"],
+  problem: ["M12 6 V13.5", "M12 17.3 V17.5"],
+};
+const glyph = (name) => drawing("glyph", "0 0 24 24", ...GLYPHS[name]);
+/** A square button with a picture. Its name shows when the pointer rests on it. */
+const iconButton = (name, label, work, props = {}) => {
+  const b = button("", work, { className: "icon-button", title: label, "aria-label": label, ...props });
+  b.append(glyph(name));
+  return b;
+};
+
 const move = (node, frames, duration, options = {}) =>
   node.animate(frames, { duration: calm.matches ? 1 : duration, easing: EASE, fill: "both", ...options, ...(calm.matches && { delay: 0 }) }).finished.catch(() => {});
 
@@ -144,12 +216,13 @@ async function openCurtain() {
   if (calm.matches) return;
   const cloth = curtain();
   document.body.append(cloth);
-  move($("path", cloth), [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], 380, { delay: 300 });
-  await move($("b", cloth), [{ clipPath: HIDDEN_RIGHT }, { clipPath: SHOWN }], 440, { easing: "ease-in-out" });
-  await new Promise((done) => setTimeout(done, 260));
-  move($("main"), [{ opacity: 0, transform: "translateY(18px)" }, { opacity: 1, transform: "none" }], 420, { fill: "none" });
+  const underlined = move($("path", cloth), [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], 700, { delay: 700 });
+  await move($("b", cloth), [{ clipPath: HIDDEN_RIGHT }, { clipPath: SHOWN }], 900, { easing: "ease-in-out" });
+  await underlined;
+  await new Promise((done) => setTimeout(done, 350));
+  move($("main"), [{ opacity: 0, transform: "translateY(18px)" }, { opacity: 1, transform: "none" }], 800, { fill: "none" });
   inviteToStart();
-  await move(cloth, [{ clipPath: SHOWN }, { clipPath: HIDDEN_LEFT }], 420, { easing: "cubic-bezier(0.7, 0, 0.2, 1)" });
+  await move(cloth, [{ clipPath: SHOWN }, { clipPath: HIDDEN_LEFT }], 800, { easing: "cubic-bezier(0.7, 0, 0.2, 1)" });
   cloth.remove();
 }
 
@@ -158,10 +231,10 @@ async function closeCurtain() {
   $("svg", cloth).remove();
   document.body.append(cloth);
   if (live.phase !== "idle") $("b", cloth).textContent = "Still recording in the tray";
-  move($("b", cloth), [{ opacity: 0 }, { opacity: 1 }], 200, { delay: 120 });
-  await move(cloth, [{ clipPath: HIDDEN_RIGHT }, { clipPath: SHOWN }], 340, { easing: "cubic-bezier(0.7, 0, 0.2, 1)" });
-  // Long enough to read, only when there is something to read.
-  if (live.phase !== "idle") await new Promise((done) => setTimeout(done, 380));
+  move($("b", cloth), [{ opacity: 0 }, { opacity: 1 }], 400, { delay: 350 });
+  await move(cloth, [{ clipPath: HIDDEN_RIGHT }, { clipPath: SHOWN }], 750, { easing: "cubic-bezier(0.7, 0, 0.2, 1)" });
+  // Long enough to read. The app closes the window after 3 seconds in any case.
+  if (!calm.matches) await new Promise((done) => setTimeout(done, live.phase === "idle" ? 500 : 1100));
   ask("closed");
 }
 
@@ -270,8 +343,8 @@ const kindsOf = (cues) => (kindNow() === "meeting" ? [cues.decision && "alert", 
   (cues.complexity || cues.formula) && "formula",
 ]).filter(Boolean);
 
-function lineOf(seconds, text, kinds) {
-  const line = make("li", { className: "line" }, make("time", {}, clock(seconds)), make("p", {}, text));
+function lineOf(seconds, text, kinds, name = clock(seconds)) {
+  const line = make("li", { className: "line" }, make("time", {}, name), make("p", {}, text));
   if (kinds.length) line.dataset.marked = kinds.join(" ");
   return line;
 }
@@ -279,7 +352,8 @@ function lineOf(seconds, text, kinds) {
 /** Marks follow the text when the window changes size. */
 function redrawMarks(root) {
   for (const line of $$(".line[data-marked]", root)) {
-    if (!$(".mark", line)) continue;
+    // Nothing can be measured on a hidden page. It is redrawn when it is shown.
+    if (!$(".mark", line) || !line.offsetParent) continue;
     $$(".mark", line).forEach((m) => m.remove());
     line.dataset.marked.split(" ").forEach((kind) => mark(line, kind, 0, false));
   }
@@ -293,6 +367,7 @@ addEventListener("resize", () => {
     if (!innerWidth || innerWidth === lastWidth) return drawLateMarks();
     redrawMarks(document);
     drawLateMarks();
+    placeNavLine();
     lastWidth = innerWidth;
   }, 150);
 });
@@ -470,23 +545,63 @@ async function loadTargets() {
   return all;
 }
 
-$("#choose").onclick = (e) => busyButton(e.target, async () => {
+/** Makes a list show these items. What stays keeps its button, so a click is never lost to an update. */
+function fill(list, items, key, draw, update) {
+  const old = new Map([...list.children].map((button) => [button.dataset.key, button]));
+  const now = items.map((item) => {
+    const button = old.get(key(item)) ?? draw(item);
+    button.dataset.key = key(item);
+    update(button, item);
+    return button;
+  });
+  if (now.length !== old.size || now.some((button, i) => button !== list.children[i])) list.replaceChildren(...now);
+}
+
+/** Records this from now on. A minimised window is opened, and a tab comes to the front of its window. */
+const pick = (button, args) => (button.onclick = () => busyButton(button, async () => {
+  // Closed in any case, because it covers the message when something went wrong.
+  await ask("choose", args).finally(() => $("#targets").close());
+  await loadTargets();
+  showShot();
+}));
+
+function drawTarget({ id, minimised }) {
+  const picture = minimised ? make("span", { className: "shut" }, "Minimised, opens when you choose it") : make("img", { alt: "", src: pictureOf(id) });
+  picture.onerror = () => picture.classList.add("empty");
+  const button = make("button", { type: "button", className: "target" }, picture, make("span", { className: "name" }));
+  pick(button, { id });
+  return button;
+}
+
+async function fillTargets() {
   const all = await loadTargets();
-  $("#target-list").replaceChildren(...all.map(({ id, name }) => {
-    const picture = make("img", { alt: "", src: pictureOf(id) });
-    picture.onerror = () => picture.classList.add("empty");
-    const choice = make("button", { type: "button", className: "target", "aria-pressed": id === target.id }, picture, make("span", {}, name));
-    choice.onclick = async () => {
-      await ask("choose", { id }).catch(fail);
-      $("#targets").close();
-      await loadTargets().catch(fail);
-      showShot();
-    };
-    return choice;
-  }));
+  fill($("#target-list"), all, (t) => `${t.id} ${t.minimised}`, drawTarget, (button, { id, name }) => {
+    button.ariaPressed = id === target.id;
+    $(".name", button).textContent = name;
+  });
+}
+
+async function fillTabs() {
+  const tabs = await ask("tabs");
+  $("#tabs").hidden = !tabs.length;
+  fill($("#tab-list"), tabs, (t) => `${t.id} ${t.place} ${t.name}`, ({ id, place, name }) => {
+    const button = make("button", { type: "button" }, name || "Tab without a name");
+    pick(button, { id, place, name });
+    return button;
+  }, () => {});
+}
+
+$("#choose").onclick = (e) => busyButton(e.target, async () => {
+  $("#target-list").replaceChildren();
+  await fillTargets();
   $("#targets").showModal();
   move($("#targets"), [{ opacity: 0, transform: "translateY(16px)" }, { opacity: 1, transform: "none" }], 240, { fill: "none" });
+  // Busy browsers take a moment, the windows do not wait for them.
+  await fillTabs();
 });
+// Windows that open, close or change meanwhile, and the tabs after a look at the browser.
+setInterval(() => $("#targets").open && !outOfSight() && fillTargets().catch(() => {}), 2000);
+addEventListener("focus", () => $("#targets").open && fillTabs().catch(() => {}));
 // A click beside it closes it, like a menu.
 $("#targets").onclick = (e) => e.target === e.currentTarget && e.currentTarget.close();
 
@@ -678,7 +793,8 @@ async function lectureSaved({ path, finished }) {
 
 // ---------- Notes ----------
 
-const noteLink = (path) => `#notes/${encodeURIComponent(path)}`;
+/** A notice can also be about a page of the app, such as "#revise". */
+const noteLink = (path) => (path.startsWith("#") ? path : `#notes/${encodeURIComponent(path)}`);
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 function track(note, tickOf) {
@@ -692,16 +808,16 @@ function track(note, tickOf) {
     ...note.definitions.map((s) => spot(s, "definition")), ...note.callouts.map((s) => spot(s, "alert")));
 }
 
+const iconOf = (note) => note.video
+  ? drawing("icon film", "0 0 18 18", "M2.5 4 H15.5 V14 H2.5 Z", "M7.5 7 L11 9 L7.5 11 Z")
+  : drawing("icon", "0 0 18 18", "M4.5 2.5 H10.5 L13.5 5.5 V15.5 H4.5 Z", "M7 9 H11", "M7 12 H11");
+
 function noteItem(note) {
   const date = new Date(note.modified * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   const facts = [note.duration, note.bytes && sizeOf(note.bytes)].filter(Boolean).join(", ");
-  const film = note.video ? [drawing("film", "0 0 18 18", "M5 3 L15 9 L5 15 Z")] : [];
-  const link = make("a", { className: "note", href: noteLink(note.path), data: { path: note.path } },
-    make("span", { className: "note-title" }, ...film, note.title, make("span", { className: "sr" }, note.video ? ", with video" : "")),
-    ...(note.note ? [track(note, () => make("i"))] : []),
-    make("span", { className: "note-meta" }, make("span", {}, facts), make("span", {}, date)));
-  $(".track", link)?.setAttribute("aria-hidden", "true");
-  return make("li", {}, link);
+  return make("li", {}, make("a", { className: "note", href: noteLink(note.path), data: { path: note.path } }, iconOf(note),
+    make("span", { className: "note-title" }, note.title, make("span", { className: "sr" }, note.video ? ", with video" : "")),
+    make("span", { className: "note-meta" }, make("span", {}, facts), make("span", {}, date))));
 }
 
 async function loadRecent() {
@@ -729,17 +845,35 @@ async function showLibrary() {
     box.replaceChildren(make("p", { className: "empty" }, error.message));
     return;
   }
-  if (!library.length) {
-    box.replaceChildren(query
-      ? make("p", { className: "empty" }, `Nothing mentions "${query}".`)
-      : make("div", { className: "empty" }, make("p", {}, "Your notes and videos will be filed here, in a folder for each channel."), make("a", { className: "button", href: "#record" }, "Record the first one")));
-    return;
+  drawShelf();
+}
+
+/** Documents and videos have a shelf each. A recording with both stands on both, and opens at that page. */
+let shelf = "notes";
+const onShelf = (note, kind = shelf) => Boolean(kind === "video" ? note.video : note.note);
+function drawShelf() {
+  const box = $("#library");
+  const query = $("#search").value.trim();
+  for (const input of $$("#shelves input")) {
+    input.checked = input.value === shelf;
+    $("small", input.parentElement).textContent = library.filter((n) => onShelf(n, input.value)).length;
   }
-  box.replaceChildren(make("ul", {}, folderItem(tree(library), Boolean(query))));
+  const shown = library.filter((n) => onShelf(n));
+  if (shown.length) box.replaceChildren(make("ul", {}, folderItem(tree(shown), Boolean(query))));
+  else if (query) box.replaceChildren(make("p", { className: "empty" }, `Nothing here mentions "${query}".`));
+  else {
+    const text = shelf === "video" ? "Choose “Notes and video” or “Only video” before you record, and the videos will be filed here." : "Your notes will be filed here, in a folder for each channel.";
+    box.replaceChildren(make("div", { className: "empty" }, make("p", {}, text), make("a", { className: "button", href: "#record" }, "Record one")));
+  }
   markOpenNote();
   showFoldButton();
-  showStudying(studying);
+  showJobs();
+  if (!openPath && $("#reader .home")) drawHome();
 }
+$("#shelves").onchange = (e) => {
+  shelf = e.target.value;
+  drawShelf();
+};
 
 /** Groups the notes into the folders they are stored in. */
 function tree(notes) {
@@ -796,16 +930,18 @@ async function setFolder(button, open) {
 const channelButtons = () => $$("#library .folder").filter((b) => b.dataset.folder);
 function showFoldButton() {
   const anyOpen = channelButtons().some((b) => b.getAttribute("aria-expanded") === "true");
-  $("#fold").textContent = anyOpen ? "Close all" : "Open all";
+  $("#fold").textContent = anyOpen ? "Close all folders" : "Open all folders";
 }
 $("#fold").onclick = () => {
-  const open = $("#fold").textContent === "Open all";
+  const open = $("#fold").textContent === "Open all folders";
   channelButtons().forEach((b) => (b.getAttribute("aria-expanded") === "true") !== open && setFolder(b, open));
 };
 $("#browse").onclick = (e) => busyButton(e.target, () => ask("openFolder"));
 
 let openPath = null;
 function markOpenNote() {
+  if (openPath) $("#home").removeAttribute("aria-current");
+  else $("#home").setAttribute("aria-current", "page");
   for (const link of $$("#library .note")) {
     if (link.dataset.path === openPath) link.setAttribute("aria-current", "true");
     else link.removeAttribute("aria-current");
@@ -821,39 +957,114 @@ $("#search").oninput = () => {
 /** The note on screen: its path, text, and earlier texts to go back to. */
 let note = null;
 
+// Each part of a recording has a page of its own, and only one is on screen.
+const PAGES = { notes: "Notes", video: "Video", original: "Original", transcript: "Transcript", documents: "AI documents", ask: "Ask", marks: "My marks" };
+let page = "notes";
+
+const sheet = (name, ...children) => make("section", { className: "page", id: `page-${name}`, role: "tabpanel", "aria-labelledby": `tab-${name}`, data: { page: name } }, ...children);
+
+function showPage(name) {
+  const pages = $$("#reader .page");
+  page = (pages.find((p) => p.dataset.page === name) ?? pages[0]).dataset.page;
+  for (const p of pages) p.hidden = p.dataset.page !== page;
+  for (const tab of $$("#reader [role=tab]")) {
+    tab.setAttribute("aria-selected", tab.dataset.page === page);
+    tab.tabIndex = tab.dataset.page === page ? 0 : -1;
+  }
+  // Nobody could stop a video that plays on a page out of sight.
+  if (page !== "video") $("#reader video")?.pause();
+  redrawMarks($(`#page-${page}`));
+  pageShown();
+}
+
+/** The names of the pages, and what helps to read them. */
+function readingBar(names) {
+  const tabs = make("div", { className: "pages", role: "tablist", "aria-label": "Parts of this recording", hidden: names.length < 2 }, ...names.map((name) =>
+    make("button", { type: "button", role: "tab", id: `tab-${name}`, "aria-controls": `page-${name}`, data: { page: name }, onclick: () => showPage(name) }, note?.paged && name === "transcript" ? "Text" : PAGES[name])));
+  tabs.onkeydown = (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    showPage(names[(names.indexOf(page) + step + names.length) % names.length]);
+    $(`#tab-${page}`).focus();
+  };
+  const label = () => ($("#notes").hasAttribute("data-wide") ? "Show the folders" : "Hide the folders");
+  const wide = iconButton("list", label(), () => {
+    localStorage.setItem("wide", $("#notes").toggleAttribute("data-wide") ? "yes" : "");
+    wide.title = label();
+    wide.setAttribute("aria-label", label());
+    redrawMarks($("#reader"));
+  }, { className: "icon-button wide" });
+  return make("div", { className: "reading-bar" }, tabs, make("div", { className: "buttons" }, ...readingTools(), wide),
+    make("div", { className: "read-so-far", "aria-hidden": "true" }));
+}
+$("#notes").toggleAttribute("data-wide", localStorage.getItem("wide") === "yes");
+
+/** The headings beside the notes. The one being read is marked. */
+function outline(doc, scroller) {
+  const headings = $$("h2, h3", doc);
+  const links = headings.map((h) => make("button", { type: "button", className: h.tagName === "H3" ? "inner" : "", onclick: () =>
+    h.scrollIntoView({ block: "start", behavior: calm.matches ? "instant" : "smooth" }) }, h.dataset.name ?? h.textContent));
+  const follow = () => {
+    const top = scroller.getBoundingClientRect().top + 60;
+    // At the end the last headings cannot reach the top any more.
+    const atEnd = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+    const now = atEnd ? headings.length - 1 : Math.max(0, headings.findLastIndex((h) => h.getBoundingClientRect().top <= top));
+    links.forEach((l, i) => (i === now ? l.setAttribute("aria-current", "true") : l.removeAttribute("aria-current")));
+  };
+  scroller.addEventListener("scroll", follow, { passive: true });
+  links[0]?.setAttribute("aria-current", "true");
+  return make("nav", { className: "outline", "aria-label": "On this page", hidden: headings.length < 2 }, make("h2", {}, "On this page"), ...links);
+}
+
 /** `quiet` shows a changed note again without moving anything the reader is looking at. */
 async function openNote(path, { quiet = false } = {}) {
   openPath = path;
   $("#notes").toggleAttribute("data-reading", Boolean(path));
   markOpenNote();
   const reader = $("#reader");
+  stopAloud();
   if (!path) {
     note = null;
-    return showAskAll();
+    return showHome();
   }
   let found;
   try {
     found = await ask("note", { path });
   } catch (error) {
-    if (openPath === path) reader.replaceChildren(make("p", { className: "empty" }, error.message));
+    if (openPath !== path) return;
+    reader.classList.remove("paged");
+    reader.replaceChildren(make("p", { className: "empty" }, error.message));
     return;
   }
   if (openPath !== path) return;
-  note = { ...found, path, undo: note?.path === path ? note.undo : [] };
+  note = { ...found, path, paged: /^- \*\*Length:\*\* /m.test(found.text), undo: note?.path === path ? note.undo : [] };
   const draft = readDraft(path);
   if (draft && !quiet) return openEditor(draft);
+  const filed = library.find((n) => n.path === path);
+  if (filed && !onShelf(filed)) {
+    shelf = shelf === "video" ? "notes" : "video";
+    drawShelf();
+  }
 
   const order = $$("#library .note").map((a) => a.dataset.path);
   const forward = order.indexOf(path) >= order.indexOf(openNote.shown) ? 1 : -1;
   openNote.shown = path;
-  const before = { top: reader.scrollTop, open: $(".transcript", reader)?.open };
+  const tops = new Map($$(".page", reader).map((page) => [page.dataset.page, page.scrollTop]));
   const playing = $("video", reader);
+  const kept = quiet ? $$("#page-documents, #page-ask", reader) : [];
   reader.classList.toggle("still", quiet);
-  reader.replaceChildren(...renderNote(path, note), turnPage(path));
-  // A changed line must not stop the video.
+  reader.classList.add("paged");
+  reader.replaceChildren(...renderNote(path, note));
+  // A changed line must not stop the video or take away what the AI wrote.
   if (quiet && playing) $("video", reader)?.replaceWith(playing);
-  if (quiet && before.open) $(".transcript", reader)?.setAttribute("open", "");
-  reader.scrollTop = quiet ? before.top : 0;
+  for (const old of kept) $(`#${old.id}`)?.replaceWith(old);
+  if (!quiet) page = shelf;
+  drawDocuments(!kept.length);
+  showMyMarks();
+  showPage(page);
+  showJobs();
+  if (quiet) $$(".page", reader).forEach((p) => (p.scrollTop = tops.get(p.dataset.page) ?? 0));
+  else goOnReading();
   if (!quiet) move(reader, [{ opacity: 0, transform: `translateX(${forward * 28}px)` }, { opacity: 1, transform: "none" }], 260, { fill: "none" });
   // Marks are drawn when their line first comes into view.
   const seen = new IntersectionObserver((entries) => {
@@ -889,8 +1100,8 @@ const editRows = (change) => {
 };
 const oneRow = (text) => text.replace(/\s+/g, " ").trim().replaceAll("<", "&lt;");
 /** The start of a line with a time, and with a box to tick if it is a task. */
-const STAMPED = /^- (?:\[([ x])\] )?`\[([\d:]+)\]` /;
-const secondsOf = (stamp) => stamp.split(":").reduce((t, p) => t * 60 + Number(p), 0);
+const STAMPED = /^- (?:\[([ x])\] )?`\[([\d:]+|p\. \d+)\]` /;
+const secondsOf = (stamp) => stamp.startsWith("p. ") ? Number(stamp.slice(3)) * 60 : stamp.split(":").reduce((t, p) => t * 60 + Number(p), 0);
 
 /** Copies a line to the important ones, in time order. */
 function markImportant(rows, row) {
@@ -1008,24 +1219,29 @@ function openEditor(draft) {
       save.click();
     }
   };
-  $("#reader").classList.remove("still");
+  $("#reader").classList.remove("still", "paged");
   $("#reader").replaceChildren(make("div", { className: "editor" }, make("div", { className: "buttons" }, save, cancel, state), area));
   area.focus();
   area.setSelectionRange(0, 0);
   area.scrollTop = 0;
 }
 
-function panel(name, ...children) {
-  const open = $("#reader .panel");
-  open?.remove();
-  if (open?.dataset.name === name) return null;
-  const form = make("form", { className: "panel", data: { name } }, ...children);
+/** A form in a window of its own. The last child is the button that does it. */
+function panel(title, ...children) {
+  const dialog = $("#panel");
+  const go = children.pop();
+  const form = make("form", {}, make("h2", { id: "panel-title" }, title), ...children, make("div", { className: "buttons" }, go, button("Cancel", () => dialog.close())));
   form.onsubmit = (e) => e.preventDefault();
-  $("#reader header").append(form);
-  $("input", form)?.focus({ preventScroll: true });
-  form.scrollIntoView({ block: "nearest", behavior: calm.matches ? "instant" : "smooth" });
+  dialog.replaceChildren(form);
+  dialog.showModal();
+  move(dialog, [{ opacity: 0, transform: "translateY(16px)" }, { opacity: 1, transform: "none" }], 240, { fill: "none" });
   return form;
 }
+const closePanel = () => $("#panel").close();
+// A handler that returns false would cancel the click, and with it the button that sends the form.
+$("#panel").onclick = (e) => {
+  if (e.target === e.currentTarget) closePanel();
+};
 
 function rewritePanel() {
   const { path, edited } = note;
@@ -1033,15 +1249,16 @@ function rewritePanel() {
     exam: "With AI, for an exam", meeting: "With AI, as meeting minutes", summary: "With AI, as a summary",
     0.15: "Without AI, only the main lines", 0.27: "Without AI, a good overview", 0.45: "Without AI, most of it",
   });
-  const go = make("button", { className: "primary" }, "Rewrite the notes");
-  const form = panel("rewrite", make("label", {}, "Make the notes again from the transcript", how),
+  const go = make("button", { className: "primary" }, "Write them");
+  const form = panel("Write the notes again", make("label", {}, "How to write them, from the transcript", how),
     make("p", { className: "quiet", hidden: !edited }, "Notes without AI replace your edits, and Undo brings them back. Notes with AI go into a new file."), go);
-  if (form) form.onsubmit = (e) => {
+  form.onsubmit = (e) => {
     e.preventDefault();
-    if (how.value in IDLE) return studyNote(path, how.value);
+    if (how.value in IDLE) return closePanel(), studyNote(path, how.value);
     busyButton(go, async () => {
       const before = note.text;
       await ask("rewriteNote", { path, ratio: Number(how.value) });
+      closePanel();
       note.undo.push(before);
       await openNote(path);
       showLibrary();
@@ -1050,94 +1267,96 @@ function rewritePanel() {
 }
 
 /** Questions are answered from the transcript, and each answer leads to the place it comes from. */
-function askPanel() {
-  const { path } = note;
-  const question = make("input", { placeholder: "What was said about…" });
+function askPage(path) {
+  const question = make("input", { placeholder: note.paged ? "What does it say about…" : "What was said about…" });
   const go = make("button", { className: "primary" }, "Ask");
-  const answers = make("div", { className: "answers", "aria-live": "polite" });
-  const form = panel("ask", make("label", {}, "Ask about this recording", question), go, answers);
-  if (form) form.onsubmit = async (e) => {
+  const place = make("div", { className: "result", "aria-live": "polite" }, make("p", { className: "quiet" }, note.paged ? "The answer comes from the text, with its pages." : "The answer comes from what was said, with the times where it was said."));
+  const form = make("form", { className: "wish" }, make("label", {}, note.paged ? "Ask about this document" : "Ask about this recording", question), go);
+  form.onsubmit = (e) => {
     e.preventDefault();
     if (!canStudy()) return (location.hash = "#ai");
     const text = question.value.trim();
-    if (!text) return;
-    const reply = make("p", { className: "quiet studying" }, "Looking through the transcript");
-    answers.prepend(make("div", {}, make("h3", {}, text), reply));
-    question.value = "";
-    go.disabled = true;
-    try {
-      const { answer, starts } = await ask("askNote", { path, question: text });
-      reply.className = "";
-      reply.textContent = answer;
-      const places = starts.map((at) => {
-        const jump = make("button", { type: "button" }, clock(at));
-        jump.onclick = () => showInTranscript(at);
-        return jump;
-      });
-      reply.after(make("div", { className: "buttons small" }, ...places));
-    } catch (error) {
-      reply.className = "taken";
-      reply.textContent = error.message;
-    } finally {
-      go.disabled = false;
-    }
+    if (!text) return question.focus();
+    busyButton(go, async () => {
+      const reply = make("p", { className: "quiet studying" }, note.paged ? "Looking through the document" : "Looking through the transcript");
+      place.replaceChildren(make("h2", {}, text), reply);
+      try {
+        const { answer, starts } = await ask("askNote", { path, question: text });
+        question.value = "";
+        reply.className = "";
+        reply.textContent = answer;
+        reply.after(make("div", { className: "buttons small" }, ...starts.map((at) => button(placeName(at), () => showInTranscript(at)))));
+      } catch (error) {
+        reply.className = "taken";
+        reply.textContent = error.message;
+      }
+    });
   };
+  return sheet("ask", make("div", { className: "sheet asking" }, form, place));
 }
 
-/** Plays the video from there, if this note has one. */
+/** Plays the video from there, on its own page. */
 function playFrom(seconds) {
   const video = $("#reader video");
   if (!video) return;
+  showPage("video");
   video.currentTime = seconds;
   video.play().catch(() => {});
 }
 
-/** Opens the transcript at the last line that starts by then. */
-function showInTranscript(seconds) {
-  playFrom(seconds);
-  const transcript = $("#reader .transcript");
-  if (!transcript) return;
-  transcript.open = true;
-  const line = $$(".line", transcript).findLast((l) => Number(l.dataset.at) <= seconds) ?? $(".line", transcript);
-  line?.scrollIntoView({ block: "center", behavior: calm.matches ? "instant" : "smooth" });
-  line?.classList.remove("found");
-  void line?.offsetWidth;
-  line?.classList.add("found");
+/** The pages of a PDF as they look. Each is drawn when it comes near. */
+function originalPage(path) {
+  const place = make("div", { className: "leaves" }, make("p", { className: "quiet" }, "Opening the document"));
+  ask("pages", { path }).then((shapes) => place.replaceChildren(...shapes.map((shape, i) =>
+    make("figure", { className: "leaf", vars: { "--shape": 1 / shape } },
+      make("img", { loading: "lazy", alt: `Page ${i + 1}`, src: `/page/${i + 1}/${encodeURIComponent(path)}` }), make("figcaption", {}, `${i + 1} of ${shapes.length}`)))))
+    .catch((error) => place.replaceChildren(make("p", { className: "taken" }, error.message)));
+  return sheet("original", place);
 }
 
-function exportPanel() {
+function showOriginal(number) {
+  showPage("original");
+  $$("#page-original .leaf")[number - 1]?.scrollIntoView({ block: "start", behavior: calm.matches ? "instant" : "smooth" });
+}
+
+/** Points at a line, on whichever page it is. */
+function pointAt(line) {
+  if (!line) return;
+  showPage(line.closest(".page").dataset.page);
+  line.scrollIntoView({ block: "center", behavior: calm.matches ? "instant" : "smooth" });
+  line.classList.remove("found");
+  void line.offsetWidth;
+  line.classList.add("found");
+}
+
+/** Plays the video there, shows the page of the document, or else opens the transcript at the last line that starts by then. */
+function showInTranscript(seconds) {
+  if (note.video) return playFrom(seconds);
+  if (note.original === "pdf") return showOriginal(pageOf(seconds));
+  const lines = $$("#page-transcript .line");
+  pointAt(lines.findLast((l) => Number(l.dataset.at) <= seconds) ?? lines[0]);
+}
+
+function exportMenu() {
   const { path } = note;
-  const save = (label, form) => {
-    const b = make("button", { type: "button" }, label);
-    b.onclick = () => busyButton(b, async () => {
-      if (await ask("exportNote", { path, form })) b.textContent = "Saved";
-    });
-    return b;
-  };
-  const copy = make("button", { type: "button" }, "Copy for Word or email");
-  copy.onclick = () => busyButton(copy, async () => {
-    await copyFormatted();
-    copy.textContent = "Copied, now paste it";
-  });
-  const print = make("button", { type: "button" }, "Print or save as PDF");
-  print.onclick = printNote;
-  const simple = (label, work) => {
-    const b = make("button", { type: "button" }, label);
-    b.onclick = () => busyButton(b, work);
-    return b;
-  };
-  panel("export", make("div", { className: "buttons" }, print, copy,
-    save("Flashcards for Anki or Excel", "cards"), save("Subtitles", "srt"), save("Markdown", "md"),
-    simple("Open the file", () => ask("openNote", { path })), simple("Show in folder", () => ask("revealNote", { path }))));
+  const save = (label, form) => button(label, async () => (await ask("exportNote", { path, form })) && say("Saved"));
+  return menu("Export",
+    ["Share", button("Print or save as PDF", printNote), button("Copy for Word or email", async () => {
+      await copyFormatted();
+      say("Copied, now paste it");
+    })],
+    ["Save as", save("Flashcards for Anki or Excel", "cards"), save("Subtitles", "srt"), save("Markdown", "md")],
+    ["Open", button("In another program", () => ask("openNote", { path }))]);
 }
 
 /** The note without the transcript and the app's own buttons, as formatted text. */
 async function copyFormatted() {
-  const page = $("#reader").cloneNode(true);
-  $$(".buttons, .panel, .track, .turn, .transcript, .mark, .edit-tools, svg", page).forEach((n) => n.remove());
-  $$(".player", page).forEach((p) => p.remove());
+  const page = make("div", {}, ...$$("#reader h1, #reader .facts, #page-notes .sheet").map((part) => part.cloneNode(true)));
+  $$(".mark, .edit-tools, .writing", page).forEach((n) => n.remove());
   $$("details", page).forEach((d) => d.replaceWith(...[...d.children].map((c) => make(c.tagName === "SUMMARY" ? "h4" : "p", {}, c.textContent))));
   $$("time", page).forEach((t) => t.replaceWith(`${t.textContent} `));
+  $$(".track", page).forEach((t) => t.remove());
+  $$("button", page).forEach((b) => b.replaceWith(b.textContent));
   $$("input", page).forEach((i) => i.replaceWith(i.checked ? "Done: " : ""));
   $$("li p", page).forEach((p) => p.replaceWith(...p.childNodes));
   $$("*", page).forEach((n) => [...n.attributes].forEach((a) => n.removeAttribute(a.name)));
@@ -1147,25 +1366,11 @@ async function copyFormatted() {
   })]);
 }
 
-/** The note that a language model is working on. */
-let studying = null;
-let studyingAll = false;
-function showStudying(path, percent = 0) {
-  if (studying && !path && $("#saved-open").href.endsWith(noteLink(studying))) $("#saved-study").textContent = "";
-  studying = path;
-  const share = percent ? `, ${percent}%` : "";
-  if (path && $("#saved-open").href.endsWith(noteLink(path))) $("#saved-study").textContent = `. The AI is writing${share}`;
-  for (const link of $$("#library .note")) link.classList.toggle("studying", link.dataset.path === path);
-  const b = $("#reader .study");
-  if (b) {
-    const here = path === openPath;
-    b.disabled = here;
-    b.classList.toggle("studying", here);
-    b.textContent = here ? `Writing${share}` : b.dataset.label;
-  }
-  const left = library.filter((n) => n.note && !n.exam && !n.edited).length;
-  $("#study-all").hidden = !studyingAll && (left < 2 || !canStudy());
-  $("#study-all").textContent = studyingAll ? `Stop, ${left} left` : "AI notes for all";
+/** Everything that was missed is written in the background, one after the other. */
+function showWaiting(left) {
+  const box = $("#background");
+  box.hidden = !left;
+  $("span", box).textContent = `Writing in the background, ${left} ${left === 1 ? "recording" : "recordings"} left`;
 }
 const canStudy = () => Boolean(settings?.canWrite);
 
@@ -1173,46 +1378,26 @@ const canStudy = () => Boolean(settings?.canWrite);
 async function studyNote(path, style = null) {
   if (!canStudy()) return (location.hash = "#ai");
   const before = note.text;
-  showStudying(path);
+  // Something else may be written right now, and then this one is next.
+  startJob(path, "notes", { queued: true });
   try {
     const to = await ask("studyNote", { path, style });
     if (openPath !== path) return;
     if (to !== path) return location.replace(noteLink(to));
     note.undo.push(before);
     await openNote(path);
+    say("The notes are written");
   } catch (error) {
     fail(error);
   } finally {
-    showStudying(null);
+    endJob(path, "notes");
   }
 }
 
 function studyButton(path, exam) {
-  const label = exam ? "Write again with AI" : "Write with AI";
-  const b = make("button", { className: exam ? "study" : "study primary", data: { label } }, label);
-  b.onclick = () => studyNote(path);
-  if (studying === path) queueMicrotask(() => showStudying(path));
-  return b;
+  const label = exam ? "Write again" : "Write with AI";
+  return make("button", { type: "button", className: exam ? "study" : "study primary", data: { label }, title: "Has the AI write these notes from the transcript", onclick: () => studyNote(path) }, make("span", {}, label));
 }
-
-$("#study-all").onclick = async () => {
-  studyingAll = !studyingAll;
-  showStudying(studying);
-  if (!studyingAll) return;
-  try {
-    while (studyingAll) {
-      const next = library.find((n) => n.note && !n.exam && !n.edited);
-      if (!next) break;
-      await ask("studyNote", { path: next.path });
-      await showLibrary();
-    }
-  } catch (error) {
-    fail(error);
-  } finally {
-    studyingAll = false;
-    showStudying(null);
-  }
-};
 
 /** Markdown that a model or the user wrote freely, as nodes. */
 function prose(text) {
@@ -1247,57 +1432,106 @@ function prose(text) {
 
 const LANGUAGES = ["Hindi", "Hinglish", "English", "Bengali", "Tamil", "Telugu", "Marathi", "Gujarati", "Kannada", "Malayalam", "Punjabi", "Urdu", "Spanish", "French", "German", "Portuguese", "Arabic", "Chinese", "Japanese"];
 
-/** Everything a model can make from a note. */
-function toolsPanel() {
-  const { path } = note;
-  const result = make("div", { className: "answers result", "aria-live": "polite" });
-  const title = $("#reader h1").textContent;
+/** What a model can make from a note. The first ones are written without being asked for. */
+const DOCUMENTS = {
+  sheet: ["Cheat sheet", "Facts, formulas and steps to look up, on one page."],
+  simple: ["Explained simply", "The subject from the beginning, in plain words."],
+  quiz: ["Quiz", "Questions that show whether you understood it."],
+  email: ["Follow-up email", "What was decided and who does what, ready to send."],
+  article: ["Article", "Flowing text for somebody who was not there."],
+  translate: ["Translation", "The notes in another language."],
+  own: ["Your own wish", "Say what you want, and it is written from the notes."],
+};
+/** Why the last try failed, by path and name. */
+const failed = new Map();
+let shownDocument = "sheet";
 
-  const wait = (what) => result.replaceChildren(make("p", { className: "quiet studying" }, what));
-  const run = async (label, tool, wish = "") => {
-    if (!canStudy()) return (location.hash = "#ai");
-    wait(`Writing: ${label}`);
-    try {
-      const { text } = await ask("rework", { path, tool, wish });
-      const saved = button("Save to the library", async (b) => {
-        const to = await ask("addNote", { path, title: `${title}: ${label}`, text });
-        b.replaceWith(make("a", { className: "button", href: noteLink(to) }, "Open the saved text"));
-        showLibrary();
-      });
-      const copy = button("Copy", async (b) => {
-        await navigator.clipboard.writeText(text);
-        b.textContent = "Copied";
-      });
-      result.replaceChildren(make("div", {}, make("div", { className: "prose" }, ...prose(text)), make("div", { className: "buttons small" }, copy, saved)));
-    } catch (error) {
-      result.replaceChildren(make("p", { className: "taken" }, error.message));
-    }
-  };
-  const language = select(Object.fromEntries(LANGUAGES.map((l) => [l, l])), "Hindi");
-  const wish = make("input", { placeholder: "Compare the two methods in a table", "aria-label": "What else to write" });
-  const own = button("Write it", () => wish.value.trim() ? run("own text", "own", wish.value) : wish.focus());
-  const form = panel("tools",
-    make("div", { className: "buttons" },
-      button("Quiz me", async () => {
-        if (!canStudy()) return (location.hash = "#ai");
-        wait("Thinking of questions");
-        try {
-          playQuiz(result, (await ask("quiz", { path })).questions);
-        } catch (error) {
-          result.replaceChildren(make("p", { className: "taken" }, error.message));
-        }
-      }),
-      button("Explain it simply", () => run("explained simply", "simple")),
-      button("Cheat sheet", () => run("cheat sheet", "sheet")),
-      button("Follow-up email", () => run("follow-up email", "email")),
-      button("Article", () => run("article", "article"))),
-    make("div", { className: "wish" }, make("label", {}, "Translate to", language), button("Translate", () => run(language.value, "translate", language.value))),
-    make("div", { className: "wish" }, make("label", {}, "Or anything else", wish), own),
-    result);
-  if (form) form.onsubmit = (e) => {
-    e.preventDefault();
-    own.click();
-  };
+/** The background helper started one, or is done with it. */
+async function showMaking(path, name, on, job) {
+  if (on) startJob(path, name, job);
+  else endJob(path, name);
+  if (path !== openPath || !note) return;
+  if (!on) {
+    const { documents } = await ask("note", { path }).catch(() => note);
+    if (path !== openPath || !note) return;
+    note.documents = documents;
+  }
+  drawDocuments(name === shownDocument);
+}
+
+async function makeDocument(name, wish = "") {
+  if (!canStudy()) return (location.hash = "#ai");
+  const { path } = note;
+  const key = jobKey(path, name);
+  if (jobs.has(key)) return;
+  startJob(path, name);
+  failed.delete(key);
+  drawDocuments(true);
+  try {
+    const made = await ask("makeDocument", { path, name, wish });
+    if (note?.path === path) note.documents[name] = made;
+  } catch (error) {
+    failed.set(key, error.message);
+  } finally {
+    endJob(path, name);
+    if (note?.path === path) drawDocuments(name === shownDocument);
+  }
+}
+
+/** The list on the left, and with `all` also the document beside it. */
+function drawDocuments(all) {
+  const place = $("#page-documents");
+  if (!place) return;
+  const { path, documents } = note;
+  for (const b of $$(".kinds button", place)) {
+    const { name } = b.dataset;
+    b.setAttribute("aria-pressed", name === shownDocument);
+    $("small", b).textContent = jobs.has(jobKey(path, name)) ? "Writing" : documents[name] ? "Ready" : "Not written yet";
+  }
+  if (!all) return;
+  const name = shownDocument;
+  const [title, about] = DOCUMENTS[name];
+  const key = jobKey(path, name);
+  const made = documents[name];
+  const work = jobs.has(key);
+
+  // A translation needs a language, and an own wish the wish.
+  const field = name === "translate" ? select(Object.fromEntries(LANGUAGES.map((l) => [l, l])), made?.wish || "Hindi")
+    : name === "own" ? make("input", { value: made?.wish ?? "", placeholder: "Compare the two methods in a table" }) : null;
+  const go = button(made ? "Write again" : "Write it", () => (field && !field.value.trim() ? field.focus() : makeDocument(name, field?.value ?? "")), { className: made ? "" : "primary", disabled: work });
+  const label = field && make("label", {}, name === "translate" ? "Language" : "What to write", field);
+  const tools = made && !work ? [go] : work ? [] : [go];
+  if (made?.text) {
+    tools.push(button("Copy", async () => {
+      await navigator.clipboard.writeText(made.text);
+      say("Copied");
+    }), button("Save as a document", async () => {
+      const recording = $("#reader h1").textContent;
+      await ask("addNote", { path, title: `${recording}: ${name === "translate" ? made.wish : title.toLowerCase()}`, text: made.text });
+      showLibrary();
+      say("Saved in the same folder");
+    }));
+  }
+  const text = make("div", { className: "prose" });
+  const body = work ? [meter(key), make("p", { className: "quiet" }, "You can go on with something else. The bell tells you when it is ready.")]
+    : failed.has(key) ? [make("p", { className: "taken" }, failed.get(key))]
+    : made ? [text] : [make("p", { className: "quiet" }, about)];
+  if (made?.questions && !work) playQuiz(text, made.questions);
+  else if (made && !work) text.append(...prose(made.text));
+  $(".result", place).replaceChildren(
+    make("div", { className: "result-head" }, make("div", {}, make("h2", {}, title), make("small", {}, made && !work ? `Written by ${made.model}` : "")),
+      make("form", { className: "wish", onsubmit: (e) => (e.preventDefault(), go.click()) }, ...(label && !work ? [label] : []), ...tools)),
+    ...body);
+}
+
+function documentsPage() {
+  const kinds = Object.entries(DOCUMENTS).map(([name, [title]]) => button(title, () => {
+    shownDocument = name;
+    drawDocuments(true);
+  }, { data: { name } }));
+  kinds.forEach((b) => b.append(make("small", {})));
+  if (!note.documents[shownDocument]) shownDocument = Object.keys(DOCUMENTS).find((name) => note.documents[name]) ?? "sheet";
+  return sheet("documents", make("div", { className: "side-by-side papers" }, make("nav", { className: "kinds", "aria-label": "Documents" }, ...kinds), make("div", { className: "result", "aria-live": "polite" })));
 }
 
 /** One question after the other. The first try counts. */
@@ -1337,14 +1571,48 @@ function playQuiz(place, questions) {
   show();
 }
 
+/** What the list of all recordings shows, and in which order. */
+let homeOnly = "all";
+let homeOrder = { by: "date", down: true };
+const COLUMNS = {
+  name: ["Name", (n) => n.title],
+  folder: ["Folder", (n) => n.folder || "No folder"],
+  what: ["What there is", (n) => [n.note && (n.exam ? "AI notes" : "Notes"), n.video && "Video", n.marks && `${n.marks} ${n.marks === 1 ? "mark" : "marks"}`].filter(Boolean).join(", ")],
+  length: ["Length", (n) => n.duration, (n) => n.length],
+  date: ["Date", (n) => new Date(n.modified * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }), (n) => n.modified],
+};
+const FILTERS = { all: ["All", () => true], starred: ["Starred", (n) => n.starred], marks: ["With my marks", (n) => n.marks], video: ["With video", (n) => n.video] };
+
+function drawHome() {
+  const seconds = library.reduce((sum, n) => sum + (n.duration.includes("page") ? 0 : n.length), 0);
+  const hours = seconds >= 3600 ? `${Math.floor(seconds / 3600)} h ${Math.round(seconds % 3600 / 60)} min` : `${Math.max(1, Math.round(seconds / 60))} min`;
+  $(".home .lead").textContent = library.length ? `${library.length} ${library.length === 1 ? "recording" : "recordings"}, ${hours} of speech` : "Your recordings will be listed here.";
+  drawGoOn($(".home .go-on"));
+
+  const place = $("#reader .recordings");
+  place.hidden = !library.length;
+  const [, text, value = text] = COLUMNS[homeOrder.by];
+  const shown = library.filter(FILTERS[homeOnly][1]).sort((a, b) => (homeOrder.down ? -1 : 1) * (typeof value(a) === "number" ? value(a) - value(b) : byName.compare(value(a), value(b))));
+  $("thead", place).replaceChildren(make("tr", {}, make("th", { className: "star-column" }, make("span", { className: "sr" }, "Star")), ...Object.entries(COLUMNS).map(([by, [name]]) => {
+    const sort = button(name, () => {
+      homeOrder = { by, down: homeOrder.by === by ? !homeOrder.down : by === "date" || by === "length" };
+      drawHome();
+    }, { data: { by } });
+    if (homeOrder.by === by) sort.append(glyph(homeOrder.down ? "down" : "up"));
+    return make("th", { scope: "col", "aria-sort": homeOrder.by !== by ? "none" : homeOrder.down ? "descending" : "ascending" }, sort);
+  })));
+  $("tbody", place).replaceChildren(...shown.map((n) => make("tr", {}, make("td", { className: "star-column" }, n.note ? starButton(n.path) : ""),
+    make("td", {}, make("a", { href: noteLink(n.path) }, iconOf(n), n.title)), ...["folder", "what", "length", "date"].map((c) => make("td", {}, COLUMNS[c][1](n))))));
+  $(".nothing", place).hidden = shown.length > 0;
+  for (const b of $$(".switch button", place)) b.setAttribute("aria-pressed", b.dataset.only === homeOnly);
+}
+
 /** What the reader shows while no note is open. */
-function showAskAll() {
-  const question = make("input", { placeholder: "When is the project due?", "aria-label": "Your question" });
+function showHome() {
+  const question = make("input", { placeholder: "When is the project due?" });
   const go = make("button", { className: "primary" }, "Ask");
   const answers = make("div", { className: "answers", "aria-live": "polite" });
-  const form = make("form", { className: "ask-all" }, make("h1", {}, "Ask all your notes"),
-    make("p", { className: "quiet" }, "One question, answered from every lecture and meeting, with the notes it comes from. Or choose a recording to open it."),
-    make("div", { className: "pick" }, make("label", {}, question), go), answers);
+  const form = make("form", { className: "wish" }, make("label", {}, "Ask all your notes at once", question), go);
   form.onsubmit = (e) => {
     e.preventDefault();
     const text = question.value.trim();
@@ -1352,7 +1620,7 @@ function showAskAll() {
     if (!text) return question.focus();
     busyButton(go, async () => {
       const reply = make("p", { className: "quiet studying" }, "Looking through your notes");
-      answers.prepend(make("div", {}, make("h3", {}, text), reply));
+      answers.replaceChildren(make("div", {}, make("h3", {}, text), reply));
       question.value = "";
       try {
         const { answer, sources } = await ask("askAll", { question: text });
@@ -1365,14 +1633,18 @@ function showAskAll() {
       }
     });
   };
-  $("#reader").replaceChildren(make("a", { className: "button back", href: "#notes" }, "All recordings"), form);
+  $("#reader").classList.remove("paged");
+  $("#reader").replaceChildren(make("div", { className: "home" }, make("a", { className: "button back", href: "#notes" }, "All folders"),
+    make("div", {}, make("h1", {}, "Library"), make("p", { className: "lead" })), make("section", { className: "go-on", hidden: true }), make("section", { className: "ask-all" }, form, answers),
+    make("section", { className: "recordings" }, make("div", { className: "section-head" }, make("h2", {}, "All recordings"),
+      make("div", { className: "switch" }, ...Object.entries(FILTERS).map(([only, [name]]) => button(name, () => ((homeOnly = only), drawHome()), { data: { only } })))),
+      make("table", {}, make("thead"), make("tbody")), make("p", { className: "quiet nothing", hidden: true }, "Nothing here yet."))));
+  drawHome();
 }
-$("#ask-all").onclick = () => {
-  if (openPath) location.hash = "#notes";
-  // On a narrow window the shelf makes room for it.
+$("#home").onclick = () => {
+  // On a narrow window the folders make room for it.
   $("#notes").toggleAttribute("data-reading", true);
-  showAskAll();
-  $("#reader input").focus();
+  if (!openPath) showHome();
 };
 
 /** The video of a note, with its subtitles, and what can be done with it. */
@@ -1381,15 +1653,41 @@ function player(path, film) {
   if (path !== film) {
     const track = make("track", { kind: "subtitles", label: "Subtitles", srclang: "en", src: `/subtitles/${encodeURIComponent(path)}` });
     video.append(track);
-    // The line that is being said lights up in the transcript.
+    // What is being said lights up beside the video, and stays in view unless the pointer is there.
     video.ontimeupdate = () => {
-      const lines = $$("#reader .transcript[open] .line");
-      const now = lines.findLast((l) => Number(l.dataset.at) <= video.currentTime);
-      lines.forEach((l) => l.classList.toggle("said", l === now));
+      for (const list of $$("#reader .cues")) {
+        const before = $(".said", list);
+        const now = [...list.children].findLast((l) => Number(l.dataset.at) <= video.currentTime + 0.05);
+        if (now === before) continue;
+        before?.classList.remove("said");
+        now?.classList.add("said");
+        if (now && !list.hidden && !list.matches(":hover")) list.scrollTo({ top: now.offsetTop - list.clientHeight / 3, behavior: calm.matches ? "instant" : "smooth" });
+      }
     };
   }
   video.onerror = () => video.isConnected && fail(new Error("This video cannot be played. Open it with another player to see more."));
   return make("div", { className: "player" }, video);
+}
+
+/** The video beside its times: the moments that matter, or every line. */
+function videoPage(path, film, strip, moments, said) {
+  const stage = make("div", { className: "stage-side" }, player(path, film), ...strip, videoButtons(film));
+  const lists = [["Key moments", moments], ["Every line", said]].filter(([, rows]) => rows.length).map(([label, rows]) => {
+    const list = make("ol", { className: "cues", "aria-label": label }, ...rows.map(({ at, text, kind }) => {
+      const go = make("button", { type: "button", onclick: () => playFrom(at) }, make("time", {}, clock(at)), make("span", {}, text));
+      return make("li", { data: { at, kind } }, go);
+    }));
+    return { label, list };
+  });
+  if (!lists.length) return sheet("video", stage);
+  const choose = lists.map(({ label, list }) => button(label, () => show(list)));
+  const show = (wanted) => lists.forEach(({ list }, i) => {
+    list.hidden = list !== wanted;
+    choose[i].setAttribute("aria-pressed", list === wanted);
+  });
+  show(lists[0].list);
+  return sheet("video", make("div", { className: "side-by-side watch" }, stage,
+    make("div", { className: "times" }, make("div", { className: "switch" }, ...choose), ...lists.map((l) => l.list))));
 }
 
 function clipPanel() {
@@ -1402,41 +1700,83 @@ function clipPanel() {
   const [from, fromRow] = field("From", video.currentTime);
   const [to, toRow] = field("To", Math.min(video.duration || 0, video.currentTime + 60));
   const go = make("button", { className: "primary" }, "Save the clip");
-  const form = panel("clip", fromRow, toRow, go);
-  if (form) form.onsubmit = (e) => {
+  // Under the player and not over it, because the times come from there.
+  const open = $("#reader .clip");
+  if (open) return open.remove();
+  const form = make("form", { className: "clip" }, fromRow, toRow, go);
+  $("#reader .stage-side").append(form);
+  form.onsubmit = (e) => {
     e.preventDefault();
     busyButton(go, async () => {
-      if (await ask("cutVideo", { path: film, from: secondsOf(from.value), to: secondsOf(to.value) + 1 })) go.textContent = "Saved";
+      if (await ask("cutVideo", { path: film, from: secondsOf(from.value), to: secondsOf(to.value) + 1 })) say("The clip is saved"), form.remove();
     });
   };
 }
 
-const videoButtons = (film) => make("div", { className: "buttons small" },
+const videoButtons = (film) => make("div", { className: "buttons plain-buttons" },
   button("Save a clip", clipPanel),
-  button("Save only the sound", async (b) => {
-    if (await ask("cutVideo", { path: film, picture: false })) b.textContent = "Saved";
-  }),
+  button("Save only the sound", async () => (await ask("cutVideo", { path: film, picture: false })) && say("The sound is saved")),
   button("Open in another player", () => ask("openNote", { path: film })));
 
 /** What is needed now and then. */
-function morePanel() {
+function moreMenu() {
   const { path, video: film, notionLink } = note;
-  const tools = [button("Rewrite", rewritePanel), button("Rename or move", movePanel), button("Smaller text", () => resizeText(-1)), button("Larger text", () => resizeText(1))];
-  if (settings?.notionConnected) {
-    tools.push(button(notionLink ? "Update in Notion" : "Send to Notion", async (b) => {
-      b.textContent = "Sending";
-      try {
-        note.notionLink = await ask("notionSend", { path });
-        b.textContent = "Sent to Notion";
-      } catch (error) {
-        b.textContent = "Send to Notion";
-        throw error;
-      }
+  const alone = path === film;
+  const notion = [];
+  if (settings?.notionConnected && !alone) {
+    notion.push(button(notionLink ? "Update in Notion" : "Send to Notion", async () => {
+      say("Sending to Notion");
+      const link = await ask("notionSend", { path });
+      if (note?.path === path) note.notionLink = link;
+      say("Sent to Notion");
     }));
   }
-  if (notionLink) tools.push(button("Open in Notion", () => ask("openNotion", { path })));
-  if (film) tools.push(deleteButton("Delete only the video", film, () => openNote(path)));
-  panel("more", make("div", { className: "buttons" }, ...tools, deleteButton(film ? "Delete notes and video" : "Delete")));
+  if (notionLink) notion.push(button("Open in Notion", () => ask("openNotion", { path })));
+  const remove = [deleteButton(alone ? "Delete the video" : film ? "Delete notes and video" : note.original ? "Delete notes and document" : "Delete the notes")];
+  if (film && !alone) remove.unshift(deleteButton("Delete only the video", film, () => openNote(path)));
+  return menu("More",
+    ["Notes", ...(alone ? [] : [button("Write again in another way", rewritePanel)])],
+    ["File", ...(note.original ? [button("Open the document", () => ask("openOriginal", { path }))] : []), button("Rename or move", movePanel), button("Show in folder", () => ask("revealNote", { path }))],
+    ["Notion", ...notion],
+    ["Delete", ...remove]);
+}
+
+/** Who speaks, and a way to say who they are. */
+function voicesRow() {
+  const { voices } = note;
+  if (!voices?.length) return [];
+  return [make("div", { className: "voices" }, ...voices.map(({ name, share }) => make("span", {}, whoOf(name), ` ${share}%`)),
+    button(voices.some((v) => /^(Speaker \d+|Others)$/.test(v.name)) ? "Name the speakers" : "Change the names", voicesPanel))];
+}
+const whoOf = (name) => make("b", { className: "who", data: { voice: note.voices.findIndex((v) => v.name === name) % 5 } }, name);
+
+function voicesPanel() {
+  const { path, voices } = note;
+  const inputs = voices.map(({ name, words }) => {
+    const input = make("input", { value: /^(Speaker \d+|Others|Me)$/.test(name) ? "" : name, placeholder: name, maxLength: 40, autocomplete: "off" });
+    input.setAttribute("list", "people");
+    return [input, make("label", {}, make("span", {}, whoOf(name), words ? ` “${words}”` : ""), input)];
+  });
+  // Names from other meetings, because it is often the same people.
+  const people = JSON.parse(localStorage.getItem("people") ?? "[]");
+  const go = make("button", { className: "primary" }, "Save the names");
+  const form = panel("Who is speaking?", ...inputs.map(([, label]) => label), make("datalist", { id: "people" }, ...people.map((value) => make("option", { value }))),
+    make("p", { className: "quiet" }, "The app hears that voices differ, not whose they are. If one person was taken for two, give both the same name."), go);
+  form.classList.add("people");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const names = inputs.map(([input], i) => [voices[i].name, input.value.trim()]).filter(([old, now]) => now && now !== old);
+    if (!names.length) return closePanel();
+    busyButton(go, async () => {
+      await ask("nameVoices", { path, names });
+      localStorage.setItem("people", JSON.stringify([...new Set([...names.map(([, now]) => now), ...people])].slice(0, 60)));
+      closePanel();
+      // Earlier texts have the old names.
+      if (note?.path === path) note.undo = [];
+      if (openPath === path) await openNote(path, { quiet: true });
+      say("The names are changed");
+    });
+  };
 }
 
 /** Printed with the answers and without the transcript. */
@@ -1455,12 +1795,13 @@ function movePanel() {
   folder.setAttribute("list", "folders");
   const known = make("datalist", { id: "folders" }, ...[...new Set(library.map((n) => n.folder))].map((f) => make("option", { value: f })));
   const go = make("button", { className: "primary" }, "Move");
-  const form = panel("move", make("label", {}, "Title", name), make("label", {}, "Folder", folder), known,
+  const form = panel("Rename or move", make("label", {}, "Title", name), make("label", {}, "Folder", folder), known,
     make("p", { className: "quiet" }, "A new folder name creates the folder. Use / for a folder inside a folder."), go);
-  if (form) form.onsubmit = (e) => {
+  form.onsubmit = (e) => {
     e.preventDefault();
     busyButton(go, async () => {
       const to = await ask("moveNote", { path, folder: folder.value, name: name.value });
+      closePanel();
       await showLibrary();
       if (to === path) await openNote(path, { quiet: true });
       else location.replace(noteLink(to));
@@ -1470,7 +1811,7 @@ function movePanel() {
 
 /** The first press asks, the second one does it. */
 function deleteButton(label = "Delete", path = note.path, after = () => location.replace("#notes")) {
-  const b = make("button", { type: "button" }, label);
+  const b = make("button", { type: "button", data: { stay: "" } }, label);
   let sure = false;
   const calmDown = () => {
     sure = false;
@@ -1510,27 +1851,30 @@ function turnPage(path) {
   return make("nav", { className: "turn", hidden: !links.length, "aria-label": "Other lectures in this folder" }, ...links);
 }
 
-const SIZES = ["0.9375rem", "1.0625rem", "1.1875rem", "1.375rem"];
-let size = Number(localStorage.getItem("readingSize") ?? 1);
-function resizeText(step) {
-  size = Math.min(SIZES.length - 1, Math.max(0, size + step));
-  localStorage.setItem("readingSize", size);
-  $("#reader").style.setProperty("--reading", SIZES[size]);
-  redrawMarks($("#reader"));
-}
-
 /** Turns a notes file into the page. It only needs to know the Markdown that this app writes. */
 function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam notes):\*\* /.test(text) }) {
   const plain = (s) => s.replaceAll("&lt;", "<");
+  const names = new Set(note.voices?.map((v) => v.name));
+  /** What is said, with the name of who begins to speak. */
+  const speech = (s) => {
+    const [who] = s.split(": ", 1);
+    return names.has(plain(who)) && who.length < s.length ? [whoOf(plain(who)), ...inline(s.slice(who.length))] : inline(s);
+  };
   const inline = (s) => plain(s).split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((part) =>
     part[0] === "`" ? make("code", {}, part.slice(1, -1)) : part.startsWith("**") ? make("strong", {}, part.slice(2, -2)) : part);
 
-  const head = make("header");
+  const facts = make("div", { className: "facts" });
   const body = [];
+  const said = [];
+  // Everything with a time, for the page of the video.
+  const moments = [];
+  const lines = [];
   // Only notes that this app wrote have its form.
-  const isOwn = !text || /^- \*\*(Duration|Recorded|Written by|Exam notes):\*\* /m.test(text);
+  const isOwn = !text || /^- \*\*(Duration|Length|Recorded|Written by|Exam notes):\*\* /m.test(text);
   if (!isOwn) body.push(make("div", { className: "prose" }, ...prose(text.replace(/^# .*$/m, ""))));
   const times = { callouts: [], definitions: [], length: 1 };
+  // Whether a time leads to a place in a video or a page of a PDF.
+  const canShow = film || note.original === "pdf";
   let place = body;
   let list = null;
   let points = null;
@@ -1545,20 +1889,18 @@ function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam 
     if (!row || row === "</details>") continue;
     if (row.startsWith("# ")) title = plain(row.slice(2));
     else if (row === "<details>") {
-      const details = make("details", { className: "transcript" });
-      body.push(details);
-      place = { push: (node) => details.append(node) };
+      place = said;
     } else if (row.startsWith("<summary>")) {
       section = "Transcript";
-      place.push(make("summary", {}, plain(row.replace(/<\/?summary>/g, ""))));
     } else if (row.startsWith("## ")) {
       // The file has a pictogram in front of each heading. Here the marks do that job.
       section = plain(row.slice(3)).replace(/^\P{L}+/u, "");
       place.push(make("h2", {}, section));
     } else if (row.startsWith("### ")) {
-      const [, stamp, name] = /^### \[([\d:]+)\] (.*)$/.exec(row) ?? [null, "", row.slice(4)];
-      const from = stamp && film ? button(`from ${stamp}`, () => playFrom(secondsOf(stamp)), { className: "from" }) : `from ${stamp}`;
-      place.push(make("h3", {}, ...(stamp ? [`${plain(name)}, `, from] : [plain(name)])));
+      const [, stamp, name] = /^### \[([\d:]+|p\. \d+)\] (.*)$/.exec(row) ?? [null, "", row.slice(4)];
+      const from = stamp && canShow ? button(`from ${stamp}`, () => showInTranscript(secondsOf(stamp)), { className: "from" }) : `from ${stamp}`;
+      place.push(make("h3", { data: { name: plain(name) } }, ...(stamp ? [`${plain(name)}, `, from] : [plain(name)])));
+      if (stamp) moments.push({ at: secondsOf(stamp), text: plain(name), kind: "topic" });
     } else if (item) {
       const at = secondsOf(item[2]);
       const words = row.slice(item[0].length);
@@ -1569,15 +1911,23 @@ function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam 
       if (kinds.length && /\bO\s?\([^)]{1,24}\)/.test(words)) kinds.push("formula");
       if (item[1]) times.callouts.push(at);
       if (!list) place.push((list = make("ol", { className: "lines" })));
-      const line = lineOf(at, "", kinds);
-      $("p", line).append(...inline(words));
+      const line = lineOf(at, "", kinds, placeName(at));
+      $("p", line).append(...speech(words));
       if (item[1]) {
         const box = make("input", { type: "checkbox", checked: item[1] === "x", "aria-label": "Done" });
         box.onchange = () => editRows((rows) => (rows[number] = rows[number].replace(/^- \[[ x]\]/, box.checked ? "- [x]" : "- [ ]")));
         line.classList.add("task");
         line.append(box);
       }
-      if (film) $("time", line).replaceChildren(button(clock(at), () => playFrom(at), { "aria-label": `Play from ${clock(at)}` }));
+      if (canShow) $("time", line).replaceChildren(button(placeName(at), () => showInTranscript(at), { "aria-label": film ? `Play from ${clock(at)}` : `Show page ${pageOf(at)}` }));
+      const what = { at, text: $("p", line).textContent, kind: kinds[0] ?? "" };
+      if (section === "Transcript") lines.push(what);
+      else {
+        // The same line can stand in several parts of the notes.
+        const same = moments.find((m) => m.at === at && m.text === what.text);
+        if (same) same.kind ||= what.kind;
+        else moments.push(what);
+      }
       line.dataset.at = at;
       line.dataset.row = number;
       list.append(line);
@@ -1593,12 +1943,15 @@ function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam 
       points.append(make("li", {}, ...inline(row.slice(2))));
     } else {
       const node = make("p", { className: "quiet" }, ...inline(row.replace(/^- /, "").replace(/^_(.*)_$/, "$1").replace(" | ", ", ")));
-      (section ? place : { push: (n) => head.append(n) }).push(node);
+      (section ? place : { push: (n) => facts.append(n) }).push(node);
     }
   }
 
-  const back = make("a", { className: "button back", href: "#notes" }, "All recordings");
-  head.prepend(make("h1", {}, title));
+  const back = make("a", { className: "button back", href: "#notes" }, "All folders");
+  const words = text.split("<details>")[0].split(/\s+/).length;
+  if (path !== film && words > 60) facts.append(make("p", { className: "quiet" }, `${Math.max(1, Math.round(words / 190))} min to read`));
+  const head = (...tools) => make("header", {}, make("div", { className: "title" }, make("h1", {}, title), facts, ...voicesRow()), make("div", { className: "buttons" }, back, ...tools),
+    make("div", { className: "writing", hidden: true }, meter(jobKey(path, "notes"))));
   if (path === film) {
     const write = button("Make notes from this video", async (b) => {
       b.textContent = "Listening to the video";
@@ -1610,35 +1963,37 @@ function renderNote(path, { text, video: film, exam = /\n- \*\*(Written by|Exam 
         b.textContent = "Make notes from this video";
       }
     }, { className: "primary" });
-    head.append(make("div", { className: "buttons" }, back, write, button("Rename or move", movePanel),
-      button("Show in folder", () => ask("revealNote", { path })), deleteButton()));
-    return [head, player(path, film), videoButtons(film)];
+    return [head(write, moreMenu()),
+      readingBar(["video"]), videoPage(path, film, [], [], [])];
   }
-  const edit = make("div", { className: "buttons" }, back,
-    studyButton(path, exam),
-    button("Ask a question", askPanel),
-    button("AI tools", toolsPanel),
-    button("Edit", () => openEditor()),
-    button("Export", exportPanel),
-    button("More", morePanel));
-  if (note.undo.length) edit.append(button("Undo", undo));
-  head.append(edit);
-  const top = film ? [head, player(path, film), videoButtons(film)] : [head];
 
   const strip = track(times, (at, kind) => {
-    const jump = make("button", { title: clock(at), "aria-label": `Go to ${clock(at)}` });
-    jump.onclick = () => {
-      playFrom(at);
-      const heading = kind === "alert" ? "alert" : "definition";
-      const line = $$(`#reader .line[data-marked~="${heading}"]`).find((l) => Number(l.dataset.at) === at);
-      line?.scrollIntoView({ block: "center", behavior: calm.matches ? "instant" : "smooth" });
-      line?.classList.remove("found");
-      void line?.offsetWidth;
-      line?.classList.add("found");
-    };
+    const jump = make("button", { title: placeName(at), "aria-label": `Go to ${placeName(at)}` });
+    jump.onclick = () => film ? playFrom(at) : pointAt($$(`#page-notes .line[data-marked~="${kind}"]`).find((l) => Number(l.dataset.at) === at));
     return jump;
   });
-  return times.callouts.length + times.definitions.length ? [...top, strip, ...body] : [...top, ...body];
+  const strips = times.callouts.length + times.definitions.length ? [strip] : [];
+  const doc = make("div", { className: "sheet" }, ...(film ? [] : strips), ...body);
+  const pages = [sheet("notes")];
+  pages[0].append(make("div", { className: "reading" }, make("div", {}, doc, turnPage(path)), outline(doc, pages[0])));
+  if (film) pages.push(videoPage(path, film, strips, moments.sort((a, b) => a.at - b.at), lines));
+  if (note.original === "pdf") pages.push(originalPage(path));
+  if (said.length) {
+    const label = note.paged ? "Find in the text" : "Find in the transcript";
+    const find = make("input", { type: "search", placeholder: label, "aria-label": label, autocomplete: "off" });
+    const all = said.flatMap((part) => $$(".line", part));
+    const none = make("p", { className: "quiet", hidden: true, role: "status" }, "No line has these words.");
+    find.oninput = () => {
+      const words = find.value.trim().toLowerCase();
+      all.forEach((l) => (l.hidden = !$("p", l).textContent.toLowerCase().includes(words)));
+      none.hidden = all.some((l) => !l.hidden);
+    };
+    pages.push(sheet("transcript", make("div", { className: "sheet" }, find, none, ...said)));
+  }
+  pages.push(documentsPage(), askPage(path), sheet("marks", make("div", { className: "sheet", id: "my-marks" })));
+  const tools = [starButton(path), studyButton(path, exam), button("Edit", () => openEditor()), exportMenu(), moreMenu()];
+  if (note.undo.length) tools.unshift(button("Undo", undo));
+  return [head(...tools), readingBar(pages.map((p) => p.dataset.page)), ...pages];
 }
 
 // ---------- Settings and connections ----------
@@ -1680,6 +2035,7 @@ function showChoice(list, value) {
 
 function showSettings(next) {
   settings = next;
+  showWaiting(next.waiting);
   const { config } = settings;
   const languages = Object.keys(config.models).sort((a, b) => (a === "en" ? -1 : b === "en" ? 1 : byName.compare(a, b)));
   $$("#language label").forEach((l) => l.remove());
@@ -1717,7 +2073,10 @@ function showSettings(next) {
   }
   $("#models").replaceChildren(...languages.map((code) => make("div", { className: "row" },
     make("span", {}, languageName(code)), make("small", { className: "model-file" }, config.models[code].split(/[\\/]/).at(-1)))));
-  $("#version").textContent = `LectureNexus ${settings.version}`;
+  $("#version").textContent = settings.version;
+  $("#install").hidden = settings.installed;
+  $("#installed").hidden = !settings.installed;
+  $("#sign-in").checked = settings.startsAtSignIn;
   $("#log-path").textContent = settings.logFile;
 
   $("#output-path").textContent = config.output_dir;
@@ -1750,17 +2109,57 @@ $$("#make input").forEach((i) => (i.onchange = async () => {
   if (i.value !== "notes") await loadTargets().catch(fail);
 }));
 
-$("#import").onclick = (e) => busyButton(e.target, () => ask("importFiles"));
+$("#import").onclick = $("#add-files").onclick = (e) => busyButton(e.currentTarget, () => ask("importFiles"));
+$("#install").onclick = (e) => busyButton(e.currentTarget, async () => {
+  await ask("install");
+  settings.installed = true;
+  showSettings(settings);
+  say("Installed. It is in the start menu now");
+});
+$("#sign-in").onchange = async (e) => {
+  try {
+    showSettings(await ask("startAtSignIn", { on: e.target.checked }));
+  } catch (error) {
+    e.target.checked = !e.target.checked;
+    fail(error);
+  }
+};
+$("#check-update").onclick = (e) => busyButton(e.currentTarget, async () => {
+  const place = $("#update");
+  place.replaceChildren(make("p", { className: "quiet studying" }, "Looking for a new version"));
+  try {
+    const found = await ask("checkUpdate");
+    if (!found) return place.replaceChildren(make("p", {}, "This is the newest version."));
+    const go = button("Update and start again", async () => {
+      startJob("app", "update", { percent: 0 });
+      go.replaceWith(meter(jobKey("app", "update")));
+      try {
+        await ask("installUpdate");
+      } catch (error) {
+        place.replaceChildren(make("p", { className: "taken" }, error.message));
+      } finally {
+        endJob("app", "update");
+      }
+    }, { className: "primary" });
+    place.replaceChildren(make("h3", {}, `Version ${found.version} is there, ${sizeOf(found.size)}`), make("div", { className: "prose" }, ...prose(found.about)), go);
+  } catch (error) {
+    place.replaceChildren(make("p", { className: "taken" }, error.message));
+  }
+});
+const showUpdating = (percent) => startJob("app", "update", { percent });
 $("#import-stop").onclick = (e) => {
   e.target.disabled = true;
   ask("stopImport").catch(fail);
 };
+const isDocument = (name) => /\.(pdf|docx|pptx|txt|md)$/i.test(name);
 function showImport({ name, percent, left }) {
   const box = $("#importing");
   if (box.hidden && name) $("#import-stop").disabled = false;
   box.hidden = !name;
-  $("#import-name").textContent = `Listening to ${name}${left ? `, ${left} more after it` : ""}`;
+  $("#import-name").textContent = `${isDocument(name) ? "Reading" : "Listening to"} ${name}${left ? `, ${left} more after it` : ""}`;
   $("#import-progress").value = percent;
+  if (name) startJob(name, "listening", { percent });
+  else endAll("listening");
 }
 
 for (const button of $$("[data-hotkey]")) {
@@ -2064,7 +2463,7 @@ setInterval(() => !$("#log").hidden && !document.hidden && showLog(false), 1500)
 
 // ---------- Views ----------
 
-const VIEWS = ["record", "notes", "ai", "connect", "settings", "log"];
+const VIEWS = ["record", "notes", "revise", "ai", "connect", "settings", "log"];
 let view = null;
 
 function route() {
@@ -2079,7 +2478,7 @@ function route() {
   const swap = () => {
     view = next;
     for (const v of VIEWS) $(`#${v}`).hidden = v !== next;
-    $$(".bar nav a").forEach((a) => (a.hash === `#${next}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+    $$(".rail a").forEach((a) => (a.hash === `#${next}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
     placeNavLine();
     $("main").scrollTop = 0;
     tick();
@@ -2092,15 +2491,20 @@ function route() {
     }
     // The page links in a note need the library.
     if (next === "notes") showLibrary().then(() => openNote(path));
+    if (next === "revise") showRevise();
     if (next === "log") showLog(true);
   };
-  if (next !== "notes") openNote.shown = null;
+  if (next !== "notes") {
+    openNote.shown = null;
+    stopAloud();
+    setFocus(false);
+  }
   if (view && !calm.matches) document.startViewTransition(swap);
   else swap();
 }
 function placeNavLine() {
-  const link = $(".bar nav a[aria-current]");
-  $(".nav-line").style.transform = `translateX(${link.offsetLeft + 10}px) scaleX(${(link.offsetWidth - 20) / 100})`;
+  const link = $(".rail a[aria-current]");
+  if (link) $(".nav-line").style.transform = `translateY(${link.offsetTop + (link.offsetHeight - 44) / 2}px)`;
 }
 addEventListener("hashchange", route);
 document.fonts.ready.then(placeNavLine);
@@ -2109,20 +2513,3 @@ document.fonts.ready.then(placeNavLine);
 addEventListener("contextmenu", (e) => {
   if (!e.target.closest("input, textarea") && !String(getSelection())) e.preventDefault();
 });
-addEventListener("keydown", (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === "z" && view === "notes" && !e.target.closest("input, textarea, [contenteditable]")) {
-    e.preventDefault();
-    undo();
-  }
-  if (e.ctrlKey && e.key.toLowerCase() === "f") {
-    e.preventDefault();
-    if (view !== "notes") location.hash = "#notes";
-    setTimeout(() => $("#search").select(), 50);
-  }
-});
-
-document.body.dataset.phase = "idle";
-$("#reader").style.setProperty("--reading", SIZES[size]);
-openCurtain();
-route();
-ask("ready").then(showSettings).then(loadTargets).catch(fail);

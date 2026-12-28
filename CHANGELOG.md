@@ -1,0 +1,26 @@
+# Changes
+
+## 0.6.0, 2026-12-28
+
+- Meetings tell speakers apart by their voices, and speakers can be given names.
+- PDF, Word, PowerPoint and text files become notes with page numbers. Scanned pages are read too.
+- Reminders once a day when flashcards are due.
+- Installing and removing for the current Windows user, starting with Windows, and updates from GitHub releases.
+- The app is open source under the MIT licence.
+
+## 0.5.0, 2026-12-28
+
+- A notification panel, Windows notifications, and visible progress on the button that was pressed.
+- Marks, comments, reading aloud, page looks and more search in the reader.
+- Shortcuts work from the tray, and avoid keys that other programs use.
+
+## 0.4.0, 2026-12-28
+
+- AI notes and study documents are written in the background, once for each recording.
+- A new library, with documents and videos on separate shelves, and a reader with pages.
+- Windows and browser tabs can be chosen for a video, minimised ones included.
+
+## 0.3.0, 2026-12-28
+
+- Video of the screen or a window with its sound, clips and subtitles.
+- AI tools: questions, quizzes, translations and other documents.

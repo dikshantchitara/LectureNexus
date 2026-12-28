@@ -4,6 +4,7 @@
 use crate::audio::file::AudioFile;
 use crate::audio::{FrontEnd, Input};
 use crate::config::{Config, Make, Settings};
+use crate::documents;
 use crate::engine::{Engine, Msg};
 use crate::events::{Emit, Event};
 use crate::library;
@@ -64,6 +65,11 @@ pub fn run(cfg: &Config, files: &[PathBuf], emit: &Emit) -> Result<()> {
 }
 
 fn import(settings: &Settings, file: &Path, progress: &(dyn Fn(u64) + Sync), emit: &Emit) -> Result<()> {
+    if documents::is_document(file) {
+        let note = library::add_document(&settings.get(), file, progress)?;
+        emit(Event::Saved { path: note, finished: true });
+        return Ok(());
+    }
     // The live view belongs to the recording.
     let quiet = |event| {
         if let Event::Problem { .. } = event {

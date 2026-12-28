@@ -1,14 +1,16 @@
 [package]
 name = "lecturenexus"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2024"
 description = "Turns lectures, meetings and recordings into notes, on this PC"
+license = "MIT"
+repository = "https://github.com/dikshantchitara/LectureNexus"
 
 [features]
 # CPU is the default. GPU builds need the matching SDK installed.
 vulkan = ["whisper-rs/vulkan"]
 cuda = ["whisper-rs/cuda"]
-# Puts both speech models inside the exe. They must be in the models folder when building.
+# Puts the speech and voice models inside the exe. They must be in the models folder when building.
 bundled = []
 
 [dependencies]
@@ -18,25 +20,37 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 global-hotkey = "0.11.0"
+miniz_oxide = "0.8.9"
 regex = "1.13.2"
 rfd = { version = "0.18.0", default-features = false }
 rubato = "5.1.1"
+rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.3"
 tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
+tract-onnx = "0.23.12"
 tray-icon = "0.29.0"
 unicode-segmentation = "1.14.0"
 ureq = { version = "3.6.1", default-features = false, features = ["native-tls", "json"] }
 wasapi = "0.28.0"
 whisper-rs = "0.16.0"
 windows = { version = "0.62.2", features = [
+    "Data_Pdf",
+    "Data_Xml_Dom",
     "Foundation",
+    "Foundation_Collections",
+    "Globalization",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
     "Media_Control",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
@@ -45,14 +59,21 @@ windows = { version = "0.62.2", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_IndexServer",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "UI_Notifications",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61.2", features = [
@@ -61,6 +82,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

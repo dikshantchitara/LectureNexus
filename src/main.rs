@@ -4,15 +4,19 @@ mod app;
 mod audio;
 mod config;
 mod connect;
+mod documents;
 mod engine;
 mod events;
 mod film;
 mod import;
+mod install;
 mod library;
 mod media;
 mod nlp;
+mod notices;
 mod session;
 mod study;
+mod update;
 mod window;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,7 +31,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+};
 
 /// Notes from lectures and meetings. Without a command, opens the app.
 #[derive(Parser)]
@@ -36,6 +43,9 @@ struct Cli {
     /// Settings file to use instead of the per-user config.toml.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Start without a window, only with the icon near the clock.
+    #[arg(long)]
+    tray: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -50,13 +60,20 @@ enum Command {
         #[arg(long)]
         window: Option<String>,
     },
-    /// Turn an audio or video file into notes.
+    /// Turn an audio or video file, or a document, into notes.
     #[command(alias = "wav")]
     File { file: PathBuf },
     /// Rebuild notes from a saved transcript, for example after a crash.
     Notes { transcript: PathBuf },
     /// Have a language model write better notes for a note in the notes folder.
     Exam { note: PathBuf },
+    /// Install the app for this Windows user, with shortcuts.
+    Install,
+    /// Remove an installed app. Notes stay, and with --quiet also settings and keys.
+    Uninstall {
+        #[arg(long)]
+        quiet: bool,
+    },
 }
 
 fn main() {
@@ -64,7 +81,7 @@ fn main() {
     // SAFETY: plain Win32 call without pointers.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let cli = Cli::parse();
-    let in_app = cli.command.is_none();
+    let in_app = matches!(cli.command, None | Some(Command::Uninstall { quiet: false }));
     if let Err(e) = run(cli) {
         tracing::error!("{e:#}");
         if in_app {
@@ -84,7 +101,10 @@ fn run(cli: Cli) -> Result<()> {
         bail!("{problem}");
     }
     match cli.command {
-        None => app::run(&settings, cli.config.as_deref()),
+        None if install::is_setup() => install::set_up(),
+        None => app::run(&settings, cli.config.as_deref(), cli.tray),
+        Some(Command::Install) => install::install(),
+        Some(Command::Uninstall { quiet }) => install::uninstall(quiet),
         Some(Command::Record { seconds, window }) => print_saved(transcribe(&settings, |tx, emit| {
             let target = match window {
                 Some(title) => {
@@ -103,7 +123,11 @@ fn run(cli: Cli) -> Result<()> {
             })
         })?),
         Some(Command::File { file }) => {
-            print_saved(transcribe(&settings, |tx, _| import::feed(&file, &settings.get(), &tx, &|_| {}))?)
+            let cfg = settings.get();
+            if documents::is_document(&file) {
+                return print_saved(Some(library::add_document(&cfg, &file, &|_| {})?));
+            }
+            print_saved(transcribe(&settings, |tx, _| import::feed(&file, &cfg, &tx, &|_| {}))?)
         }
         Some(Command::Exam { note }) => {
             let cfg = settings.get();
@@ -166,9 +190,22 @@ fn start_logging() -> Result<()> {
     Ok(())
 }
 
-fn error_box(text: &str) {
+fn message(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, title) = (wide(text), wide("LectureNexus"));
     // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), how | MB_SETFOREGROUND) }
+}
+
+fn error_box(text: &str) {
+    message(text, MB_ICONERROR);
+}
+
+fn info_box(text: &str) {
+    message(text, MB_ICONINFORMATION);
+}
+
+/// Asks a yes or no question. Enter gives the `usual` answer.
+fn ask_box(text: &str, usual: bool) -> bool {
+    message(text, MB_ICONQUESTION | MB_YESNO | if usual { MB_DEFBUTTON1 } else { MB_DEFBUTTON2 }) == IDYES
 }

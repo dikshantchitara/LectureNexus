@@ -5,6 +5,7 @@
 //! the same time in the video.
 
 pub mod cut;
+pub mod tabs;
 pub mod targets;
 
 mod encoder;
@@ -159,6 +160,7 @@ impl Film {
 fn open(target: Target, quality: Quality, file: &Path) -> Result<(Screen, Encoder)> {
     wasapi::initialize_mta().ok()?;
     let gpu = Gpu::new().context("The graphics of this PC cannot record videos")?;
+    target.open_up()?;
     let screen = Screen::open(&gpu, target)?;
     // Some PCs have an encoder that does not get along with the graphics that show the screen.
     let encoder = Encoder::create(&gpu, file, screen.size, quality, true).or_else(|e| {

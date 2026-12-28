@@ -37,6 +37,20 @@ threads = 0
 # Audio quieter than this RMS level (0.0 to 1.0) counts as dead silence and is skipped.
 silence_rms = 0.0005
 
+# Tell the voices in a meeting apart: Speaker 1, Speaker 2 and so on.
+speakers = true
+
+# Say once a day when flashcards that you have learned are due again.
+reminders = true
+
+# Look for a new version once a day. Nothing is installed without asking.
+updates = false
+# Where new versions are announced, in the form of GitHub.
+update_address = 'https://api.github.com/repos/dikshantchitara/LectureNexus/releases/latest'
+
+# Notifications of Windows. The panel in the app keeps them in any case.
+notifications = true
+
 # GGML Whisper models by spoken language. A relative path is looked up next to the exe, in the
 # folders above it, and in the current folder. Add others by language code, for example
 # de = 'models/ggml-base.bin'.
@@ -78,6 +92,7 @@ start = "Ctrl+Alt+R"
 pause = "Ctrl+Alt+P"
 export = "Ctrl+Alt+S"
 mark = "Ctrl+Alt+M"
+open = "Ctrl+Alt+O"
 
 # Case-insensitive regular expressions that flag sentences.
 [cues]

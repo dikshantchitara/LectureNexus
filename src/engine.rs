@@ -1,7 +1,8 @@
 //! Consumer thread: transcribes chunks with Whisper and writes the notes.
 
 use crate::audio::chunker::{AudioChunk, RATE};
-use crate::config::{AUTO, Config, Make, Settings, Style};
+use crate::audio::voices::Voices;
+use crate::config::{self, AUTO, Config, Make, Settings, Style};
 use crate::events::{Emit, Event, Line};
 use crate::library;
 use crate::media::{Video, VideoTime};
@@ -72,6 +73,10 @@ pub struct Engine<'a> {
     /// Recording time at which the current document began.
     began_at: f64,
     session: Option<Session>,
+    /// Tells who speaks. Loaded for the first meeting.
+    voices: Option<Voices>,
+    /// The number of the first new voice in this document.
+    first_voice: usize,
     skipped: f64,
     /// Marks from before the first words.
     marks: Vec<(f64, Option<f64>)>,
@@ -97,6 +102,8 @@ impl<'a> Engine<'a> {
             make: Make::Notes,
             began_at: 0.0,
             session: None,
+            voices: None,
+            first_voice: 1,
             skipped: 0.0,
             marks: Vec::new(),
             saved: Instant::now(),
@@ -163,7 +170,10 @@ impl<'a> Engine<'a> {
                         (self.emit)(Event::Problem { text: "No speech to save yet".into() });
                     }
                 }
-                Msg::Finish(film) => self.finish(film),
+                Msg::Finish(film) => {
+                    self.finish(film);
+                    (self.emit)(Event::Ended);
+                }
                 Msg::Quit => {
                     self.close();
                     break;
@@ -230,6 +240,9 @@ impl<'a> Engine<'a> {
     fn close(&mut self) {
         self.save(true);
         self.session = None;
+        if let Some(voices) = &mut self.voices {
+            voices.forget();
+        }
         self.unsaved = false;
         self.skipped = 0.0;
         self.marks.clear();
@@ -245,6 +258,12 @@ impl<'a> Engine<'a> {
                 return self.report("Transcription failed", &e);
             }
         };
+        if self.style == Style::Meeting && cfg.speakers && self.voices.is_none() {
+            match config::voice_model().and_then(|model| Voices::load(&model)) {
+                Ok(voices) => self.voices = Some(voices),
+                Err(e) => tracing::error!("Voices are not told apart: {e:#}"),
+            }
+        }
         let session = match &mut self.session {
             Some(s) => s,
             None => {
@@ -258,6 +277,8 @@ impl<'a> Engine<'a> {
                 match opened {
                     Ok(s) => {
                         self.saved = Instant::now();
+                        let number = |v: &String| v.strip_prefix("Speaker ")?.parse::<usize>().ok();
+                        self.first_voice = s.voices.iter().filter_map(number).max().unwrap_or(0) + 1;
                         self.session.insert(s)
                     }
                     Err(e) => return self.report("Cannot create the notes files", &e),
@@ -272,7 +293,18 @@ impl<'a> Engine<'a> {
         }
         self.unsaved = true;
         let (start, rate) = video_time.map_or((chunk.start, 1.0), |v| (v.start, v.rate));
-        let speaker = |s: &Segment| chunk.speaker((s.start - start) / rate, (s.end - start) / rate);
+        let mut voices = self.voices.as_mut().filter(|_| self.style == Style::Meeting && cfg.speakers);
+        let first = self.first_voice;
+        let speaker = |s: &Segment| {
+            let (from, to) = ((s.start - start) / rate, (s.end - start) / rate);
+            let side = chunk.speaker(from, to);
+            let voices = voices.as_mut().filter(|_| side != Some("Me"));
+            let voice = voices.and_then(|voices| {
+                let who = voices.who(chunk.part(from, to));
+                who.inspect_err(|e| tracing::warn!("Cannot tell who speaks: {e:#}")).ok().flatten()
+            });
+            voice.map(|n| format!("Speaker {}", first + n)).or(side.map(str::to_owned))
+        };
         match session.append(segments, chunk.overlaps_previous, video_time.is_some(), speaker) {
             Ok(added) => match NoteEngine::new(&cfg) {
                 Ok(notes) => {
@@ -383,12 +415,13 @@ impl<'a> Engine<'a> {
             model: &self.models.iter().map(Model::name).collect::<Vec<_>>().join(", "),
             skipped: s.skipped,
             marks: &s.marks,
+            pages: 0,
         };
         let cfg = self.settings.get();
         // Also set after a failure, so that a full disk is retried at the normal pace.
         self.saved = Instant::now();
         let written = NoteEngine::new(&cfg).and_then(|notes| {
-            let markdown = exporter::render(&header, &notes.build(&s.segments));
+            let markdown = exporter::render(&header, &notes.build(&s.segments).with_speakers(&s.voices));
             // The folder can change in the middle of a lecture, which stays where it began.
             library::save_generated(&s.root, &s.notes_path, &markdown)
         });

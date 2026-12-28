@@ -5,12 +5,15 @@
 
 use crate::config::{Config, Style};
 use crate::connect::writer::Writer;
+use crate::documents;
 use crate::nlp::{NoteEngine, exporter};
-use crate::session::{self, TRANSCRIPTS, Transcript};
+use crate::media::Video;
+use crate::session::{self, Session, TRANSCRIPTS, Transcript};
 use crate::study;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Serialize)]
@@ -38,6 +41,9 @@ pub struct Entry {
     /// Written by a language model, not only picked from the transcript.
     pub exam: bool,
     pub edited: bool,
+    pub starred: bool,
+    /// How many passages the user highlighted.
+    pub marks: usize,
 }
 
 /// All notes that contain every word of `query`, newest first.
@@ -83,6 +89,7 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
             .take_while(|l| !l.starts_with("## ") && !l.starts_with("<details>"))
     };
     let times = |heading: &'static str| section(heading).filter_map(line_time).collect::<Vec<u64>>();
+    let kept = documents(root, path);
     let field = |name: &str| {
         let rest = text.split_once(name)?.1;
         Some(rest.split(['|', '\n']).next()?.trim().to_owned())
@@ -96,7 +103,7 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
             .unwrap_or_else(|| session::title_of(&path.file_stem().unwrap_or_default().to_string_lossy())),
         folder: slashes(relative.parent().unwrap_or(relative)),
         modified: modified.unwrap_or_default().as_secs(),
-        duration: field("**Duration:**").unwrap_or_default(),
+        duration: field("**Duration:**").or_else(|| field("**Length:**")).unwrap_or_default(),
         terms: section("Key Concepts")
             .flat_map(|l| l.split('`').skip(1).step_by(2))
             .map(str::to_owned)
@@ -108,6 +115,8 @@ fn describe(root: &Path, path: &Path, text: &str) -> Entry {
         note: !is_video(path),
         exam: study::is_written_by_model(text),
         edited: !is_video(path) && is_edited(root, path),
+        starred: kept.contains_key("star"),
+        marks: kept.get("marks").and_then(|m| m.as_array()).map_or(0, Vec::len),
         length: text.lines().filter_map(line_time).max().unwrap_or(0),
     }
 }
@@ -127,6 +136,33 @@ pub fn video_of(note: &Path) -> Option<PathBuf> {
     [note.with_extension("mp4"), note.with_file_name(format!("{first}.mp4"))]
         .into_iter()
         .find(|v| v.is_file())
+}
+
+/// The document that a note was made from, if it is one that is kept.
+pub fn original_of(note: &Path) -> Option<PathBuf> {
+    let stem = note.file_stem()?.to_string_lossy();
+    let first = stem.split(" (updated").next()?;
+    documents::KEPT.iter().map(|kind| note.with_file_name(format!("{first}.{kind}"))).find(|p| p.is_file())
+}
+
+/// Turns a document into a note, with a copy of the document next to it. Returns the note.
+pub fn add_document(cfg: &Config, file: &Path, progress: &dyn Fn(u64)) -> Result<PathBuf> {
+    let root = &cfg.output_dir;
+    progress(0);
+    let pages = documents::read(file, progress)?;
+    let title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let video = session::unique(root, Video { title, author: "Documents".into() });
+    let style = if cfg.kind == Style::Meeting { Style::Summary } else { cfg.kind };
+    let mut session = Session::open(root, Some(video), style, chrono::Local::now(), 0.0)?;
+    session.set_pages(pages.len())?;
+    session.append(documents::segments(&pages), false, true, |_| None)?;
+    let note = session.notes_path.clone();
+    let kind = documents::kind(file);
+    if documents::KEPT.contains(&kind.as_str()) {
+        std::fs::copy(file, note.with_extension(kind)).context("Cannot copy the document")?;
+    }
+    let transcript = session::read_transcript(&transcript_of(root, &note)?)?;
+    save_generated(root, &note, &render(cfg, &transcript)?)
 }
 
 /// Moves a finished video to its place.
@@ -158,6 +194,9 @@ pub fn rescue(root: &Path, unfinished: &str) {
 fn line_time(line: &str) -> Option<u64> {
     let line = &line.replacen("- [ ] ", "- ", 1).replacen("- [x] ", "- ", 1);
     let (time, _) = line.strip_prefix("- `[")?.split_once(']')?;
+    if let Some(page) = time.strip_prefix("p. ") {
+        return Some(page.parse::<u64>().ok()? * documents::PAGE as u64);
+    }
     time.split(':').try_fold(0, |total, part| Some(total * 60 + part.parse::<u64>().ok()?))
 }
 
@@ -239,11 +278,18 @@ fn header(transcript: &Transcript) -> exporter::Header<'_> {
         model: "",
         skipped: 0.0,
         marks: &transcript.marks,
+        pages: transcript.pages,
     }
 }
 
 pub fn render(cfg: &Config, transcript: &Transcript) -> Result<String> {
-    Ok(exporter::render(&header(transcript), &NoteEngine::new(cfg)?.build(&transcript.segments)))
+    let note = exporter::render(&header(transcript), &NoteEngine::new(cfg)?.build(&transcript.segments).with_speakers(&transcript.voices));
+    Ok(with_places(transcript, note))
+}
+
+/// A document has pages where a recording has times.
+fn with_places(transcript: &Transcript, note: String) -> String {
+    if transcript.pages > 0 { exporter::number_pages(&note) } else { note }
 }
 
 /// Has a language model write better notes in place of a note. A note that the user edited is
@@ -265,7 +311,8 @@ pub fn write_with_model(
     let about = about(&transcript);
     let (guide, model) =
         study::make(writer, &cfg.exam_notes, transcript.style, &about, &lines, progress)?;
-    let fresh = study::render(&header(&transcript), &model, &guide, &lines);
+    let fresh = with_places(&transcript, study::render(&header(&transcript), &model, &guide, &lines));
+    let fresh = session::rename_voices(&fresh, &renamed(root, note, &transcript.voices))?;
     let mut fresh = keep_title(note, fresh)?;
     // A date says little, so a recording without a name gets one.
     let unnamed = fresh.lines().next().is_some_and(|l| l.contains(" — 20"));
@@ -282,10 +329,80 @@ fn about(transcript: &Transcript) -> String {
     if let Some(author) = transcript.video.as_ref().map(|v| &v.author).filter(|a| !a.is_empty()) {
         about += &format!("From: {author}\n");
     }
-    if transcript.segments.iter().any(|s| s.text.starts_with("Me: ")) {
-        about += "\"Me:\" marks the person who recorded this, and \"Others:\" everyone else.\n";
+    if transcript.pages > 0 {
+        about += "This is the text of a document, not speech, so nothing was misheard. The number before \
+                  a line is its page times 60.\n";
+    }
+    if !transcript.voices.is_empty() {
+        let mut names = transcript.voices.clone();
+        names.dedup();
+        about += &format!("A name with a colon says who speaks from there on. Heard were: {}.\n", names.join(", "));
+    }
+    if transcript.voices.iter().any(|v| v == "Me") {
+        about += "\"Me\" is the person who recorded this.\n";
+    }
+    if transcript.voices.iter().any(|v| v == "Others") {
+        about += "\"Others\" is everyone else.\n";
     }
     about
+}
+
+/// The voices that got a name since `before` was read, for what a model wrote meanwhile.
+fn renamed(root: &Path, note: &Path, before: &[String]) -> Vec<(String, String)> {
+    let now = transcript_of(root, note).and_then(|t| session::read_transcript(&t));
+    let now = now.map(|t| t.voices).unwrap_or_default();
+    before.iter().cloned().zip(now).filter(|(old, new)| old != new).collect()
+}
+
+/// Who speaks in a recording: the names, how much of the talk is theirs in percent, and how they
+/// begin, to recognise them.
+pub fn voices(root: &Path, note: &Path) -> Vec<serde_json::Value> {
+    let transcript = transcript_of(root, note).and_then(|t| session::read_transcript(&t));
+    let Ok(transcript) = transcript else { return Vec::new() };
+    let mut names = transcript.voices;
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    let mut all: Vec<(f64, String)> = vec![Default::default(); names.len()];
+    let mut now = None;
+    for s in &transcript.segments {
+        let found = s.text.split_once(": ").and_then(|(who, _)| names.iter().position(|n| n == who));
+        now = found.or(now);
+        let Some(n) = now else { continue };
+        all[n].0 += s.end - s.start;
+        let words = found.map_or(s.text.as_str(), |n| &s.text[names[n].len() + 2..]);
+        if words.len() > all[n].1.len() && all[n].1.len() < 40 {
+            all[n].1 = words.chars().take(110).collect();
+        }
+    }
+    let whole = all.iter().map(|a| a.0).sum::<f64>().max(0.01);
+    let voice = |(name, (seconds, words)): (String, (f64, String))| {
+        serde_json::json!({ "name": name, "share": (seconds / whole * 100.0).round(), "words": words })
+    };
+    names.into_iter().zip(all).map(voice).collect()
+}
+
+/// Gives the voices of a recording names, in everything that belongs to it.
+pub fn name_voices(root: &Path, note: &Path, names: &[(String, String)]) -> Result<()> {
+    let names: Vec<(String, String)> = names
+        .iter()
+        .map(|(old, new)| (old.clone(), new.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .filter(|(old, new)| !new.is_empty() && old != new)
+        .collect();
+    let odd = |c: char| c.is_control() || r#":*`"\<>[]#"#.contains(c);
+    for (_, new) in &names {
+        ensure!(new.chars().count() <= 40 && !new.contains(odd), "Use a short name without signs: {new}");
+    }
+    let transcript = transcript_of(root, note)?;
+    for file in [note, &twin(root, note)?, &transcript] {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            exporter::save(file, &session::rename_voices(&text, &names)?)?;
+        }
+    }
+    change_documents(root, note, |all| {
+        let text = session::rename_voices(&serde_json::to_string(all)?, &names)?;
+        *all = serde_json::from_str(&text)?;
+        Ok(())
+    })?
 }
 
 /// Answers a question about a note from its transcript.
@@ -307,8 +424,149 @@ fn material(cfg: &Config, note: &Path) -> Result<(String, String, Vec<session::S
     })
 }
 
+/// Everything that is written without being asked for, by the names of the tools.
+fn planned(style: Style) -> &'static [&'static str] {
+    match style {
+        Style::Meeting => &["email", "sheet"],
+        Style::Exam | Style::Summary => &["sheet", "simple", "quiz"],
+    }
+}
+
+/// The notes themselves, among the names of what is missing.
+pub const NOTES: &str = "notes";
+
+/// The notes that miss something, newest first, and what. Notes that the user edited are left as
+/// they are, and other documents are made from the notes of a model, not from the plain ones.
+pub fn missing(root: &Path) -> Vec<(PathBuf, Vec<&'static str>)> {
+    let miss = |e: Entry| {
+        let note = root.join(&e.path);
+        let transcript = transcript_of(root, &note).ok().filter(|t| t.is_file())?;
+        let transcript = session::read_transcript(&transcript).ok()?;
+        if (!e.exam && e.edited) || !study::is_enough(&transcript.segments) {
+            return None;
+        }
+        if !e.exam {
+            return Some((note, vec![NOTES]));
+        }
+        let have = documents(root, &note);
+        let names: Vec<_> = planned(transcript.style).iter().copied().filter(|n| !have.contains_key(*n)).collect();
+        (!names.is_empty()).then_some((note, names))
+    };
+    list(root, "").into_iter().filter(|e| e.note).filter_map(miss).collect()
+}
+
+/// Where the other documents of a note are kept.
+fn documents_place(root: &Path, note: &Path) -> Result<PathBuf> {
+    Ok(twin(root, note)?.with_extension("ai.json"))
+}
+
+/// What was made from a note besides its notes, by name.
+pub fn documents(root: &Path, note: &Path) -> serde_json::Map<String, serde_json::Value> {
+    let text = documents_place(root, note).and_then(|p| Ok(std::fs::read_to_string(p)?));
+    text.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Makes one of them and keeps it with the note, in place of the last one with this name.
+pub fn make_document(cfg: &Config, writer: &Writer, note: &Path, name: &str, wish: &str) -> Result<serde_json::Value> {
+    let before = transcript_of(&cfg.output_dir, note).and_then(|t| session::read_transcript(&t));
+    let before = before.map(|t| t.voices).unwrap_or_default();
+    let mut made = match name {
+        "quiz" => quiz(cfg, writer, note)?,
+        _ => rework(cfg, writer, note, name, wish)?,
+    };
+    let names = renamed(&cfg.output_dir, note, &before);
+    made = serde_json::from_str(&session::rename_voices(&made.to_string(), &names)?)?;
+    made["wish"] = wish.into();
+    // It may have been renamed or deleted in the meantime.
+    if note.is_file() {
+        change_documents(&cfg.output_dir, note, |all| all.insert(name.to_owned(), made.clone()))?;
+    }
+    Ok(made)
+}
+
+/// The page and the background work both write here, and neither may undo the other.
+fn change_documents<T>(
+    root: &Path,
+    note: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
+) -> Result<T> {
+    static KEEPING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+    let place = documents_place(root, note)?;
+    std::fs::create_dir_all(place.parent().unwrap_or(root))?;
+    let mut all = documents(root, note);
+    let changed = change(&mut all);
+    exporter::save(&place, &serde_json::to_string(&all)?)?;
+    Ok(changed)
+}
+
+/// Keeps something of the user's with a note: their highlights under "marks", or a "star". `null`
+/// takes it away.
+pub fn keep(root: &Path, note: &Path, name: &str, value: &serde_json::Value) -> Result<()> {
+    ensure!(matches!(name, "marks" | "star"), "Unknown name {name}");
+    ensure!(note.is_file(), "This note is gone");
+    change_documents(root, note, |all| match value.is_null() {
+        true => all.remove(name),
+        false => all.insert(name.to_owned(), value.clone()),
+    })?;
+    Ok(())
+}
+
+/// Days until a card comes back, by how many times in a row it was known.
+const PAUSES: [i64; 7] = [0, 1, 3, 7, 16, 35, 80];
+
+/// Everything there is to revise: questions with answers and terms with meanings, from the notes
+/// and their quizzes. Each comes with the time when it is due, which is 0 for a new one.
+pub fn all_cards(root: &Path) -> Vec<serde_json::Value> {
+    let mut all = Vec::new();
+    for entry in list(root, "").into_iter().filter(|e| e.note) {
+        let note = root.join(&entry.path);
+        let kept = documents(root, &note);
+        let mut found = std::fs::read_to_string(&note).map(|t| cards(&t)).unwrap_or_default();
+        for q in kept.get("quiz").and_then(|q| q["questions"].as_array()).into_iter().flatten() {
+            let answer = q["answer"].as_u64().and_then(|n| q["options"][n as usize].as_str());
+            if let (Some(question), Some(answer)) = (q["question"].as_str(), answer) {
+                let why = q["why"].as_str().unwrap_or_default();
+                found.push((question.to_owned(), format!("{answer}. {why}").replace("..", ".").trim().to_owned()));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (front, back) in found.into_iter().filter(|(front, _)| seen.insert(front.clone())) {
+            let state = kept.get("cards").map(|c| &c[&front]);
+            all.push(serde_json::json!({
+                "path": entry.path, "title": entry.title, "front": front, "back": back,
+                "known": state.and_then(|s| s["known"].as_u64()).unwrap_or(0),
+                "due": state.and_then(|s| s["due"].as_i64()).unwrap_or(0),
+            }));
+        }
+    }
+    all
+}
+
+/// How many cards the user has learned before and should see again by `now`.
+pub fn due_cards(root: &Path, now: i64) -> usize {
+    let is_due = |c: &serde_json::Value| c["due"].as_i64().is_some_and(|due| due > 0 && due <= now);
+    all_cards(root).iter().filter(|c| is_due(c)).count()
+}
+
+/// Writes down whether a card was known, and returns when it is due again. `now` is in seconds.
+pub fn rate_card(root: &Path, note: &Path, front: &str, known: bool, now: i64) -> Result<i64> {
+    ensure!(note.is_file(), "This note is gone");
+    change_documents(root, note, |all| {
+        let cards = all.entry("cards").or_insert_with(|| serde_json::json!({}));
+        if !cards.is_object() {
+            *cards = serde_json::json!({});
+        }
+        let before = cards[front]["known"].as_u64().unwrap_or(0) as usize;
+        let times = if known { (before + 1).min(PAUSES.len() - 1) } else { 0 };
+        let due = now + PAUSES[times] * 24 * 60 * 60;
+        cards[front] = serde_json::json!({ "known": times, "due": due });
+        due
+    })
+}
+
 /// Has something else made from a note: a cheat sheet, an email, a translation.
-pub fn rework(cfg: &Config, writer: &Writer, note: &Path, tool: &str, wish: &str) -> Result<serde_json::Value> {
+fn rework(cfg: &Config, writer: &Writer, note: &Path, tool: &str, wish: &str) -> Result<serde_json::Value> {
     let (notes, about, transcript) = material(cfg, note)?;
     let (text, model) = match tool {
         "translate" => study::translate(writer, &notes, wish)?,
@@ -317,7 +575,7 @@ pub fn rework(cfg: &Config, writer: &Writer, note: &Path, tool: &str, wish: &str
     Ok(serde_json::json!({ "text": text, "model": model }))
 }
 
-pub fn quiz(cfg: &Config, writer: &Writer, note: &Path) -> Result<serde_json::Value> {
+fn quiz(cfg: &Config, writer: &Writer, note: &Path) -> Result<serde_json::Value> {
     let (notes, about, transcript) = material(cfg, note)?;
     let (questions, model) = study::quiz(writer, &about, &notes, &transcript)?;
     Ok(serde_json::json!({ "questions": questions, "model": model }))
@@ -458,6 +716,14 @@ pub fn relocate(root: &Path, note: &Path, folder: &str, name: &str) -> Result<Pa
     if old_transcript.exists() && !new_transcript.exists() {
         std::fs::copy(&old_transcript, &new_transcript)?;
     }
+    let documents = documents_place(root, note)?;
+    if documents.exists() && !same_file {
+        std::fs::rename(&documents, documents_place(root, &target)?)?;
+    }
+    if let Some(original) = original_of(note).filter(|o| o.file_stem() == note.file_stem()) {
+        std::fs::rename(&original, target.with_extension(documents::kind(&original)))
+            .context("The document is in use, close it first")?;
+    }
     if let Some(video) = video {
         std::fs::rename(video, &target_video).context("The video is in use, close other players first")?;
     }
@@ -483,7 +749,7 @@ pub fn relocate(root: &Path, note: &Path, folder: &str, name: &str) -> Result<Pa
 /// Moves a note with its video, its twin and its transcript to the Recycle Bin, or a video alone.
 pub fn recycle(root: &Path, note: &Path) -> Result<()> {
     ensure!(note.is_file(), "This is gone already");
-    let mut files = vec![note.to_owned(), twin(root, note)?, note.with_extension("mp4")];
+    let mut files = vec![note.to_owned(), twin(root, note)?, note.with_extension("mp4"), documents_place(root, note)?];
     if is_video(note) {
         files.truncate(1);
         return recycle_files(root, note, &files);
@@ -492,6 +758,7 @@ pub fn recycle(root: &Path, note: &Path) -> Result<()> {
     let transcript = transcript_of(root, note)?;
     if !note.file_stem().is_some_and(|s| s.to_string_lossy().contains(" (updated")) {
         files.push(transcript);
+        files.extend(original_of(note));
     }
     recycle_files(root, note, &files)
 }
@@ -567,6 +834,56 @@ mod tests {
     }
 
     #[test]
+    fn documents_become_notes_with_pages() {
+        let root = std::env::temp_dir().join(format!("lecturenexus-doc-{}", std::process::id()));
+        let cfg = Config { output_dir: root.join("notes"), ..Config::parse("").unwrap() };
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Heaps.txt");
+        let line = "A heap is defined as a tree in which every parent is smaller than its children.\n";
+        std::fs::write(&file, line.repeat(90)).unwrap();
+        let note = add_document(&cfg, &file, &|_| {}).unwrap();
+        assert!(note.ends_with("Documents/Heaps.md"));
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(text.contains("- **Length:** 3 pages") && text.contains("- `[p. 1]` A heap is defined"), "{text}");
+        assert!(!text.contains("[01:") && text.contains("<summary>Text of the document</summary>"));
+        let again = add_document(&cfg, &file, &|_| {}).unwrap();
+        assert!(again.ends_with("Documents/Heaps (2).md"));
+        let entry = list(&cfg.output_dir, "").into_iter().find(|e| e.path.ends_with("Heaps.md")).unwrap();
+        assert!(entry.duration == "3 pages" && entry.length >= 180 && !entry.edited, "{entry:?}");
+        assert!(missing(&cfg.output_dir).iter().any(|(n, _)| *n == note), "a model writes better notes");
+        // The document goes where the note goes.
+        std::fs::write(note.with_extension("pdf"), "%PDF").unwrap();
+        let moved = relocate(&cfg.output_dir, &note, "Books", "Trees").unwrap();
+        assert!(original_of(&moved).unwrap().ends_with("Books/Trees.pdf"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn voices_get_names_everywhere() {
+        let root = std::env::temp_dir().join(format!("lecturenexus-names-{}", std::process::id()));
+        let cfg = Config { output_dir: root.clone(), ..Config::parse("").unwrap() };
+        let mut session = Session::open(&root, None, Style::Meeting, chrono::Local::now(), 0.0).unwrap();
+        let said = ["Good morning everyone, let us start with the budget.", "Thank you. We decided to keep the plan for the new website.", "Agreed, that is decided."];
+        let said = said.iter().enumerate().map(|(i, t)| session::Segment { start: i as f64 * 4.0, end: i as f64 * 4.0 + 4.0, text: (*t).into() });
+        let who = |s: &session::Segment| Some(format!("Speaker {}", s.start as usize / 4 % 2 + 1));
+        session.append(said.collect(), false, false, who).unwrap();
+        let note = session.notes_path.clone();
+        let transcript = session::read_transcript(&transcript_of(&root, &note).unwrap()).unwrap();
+        save_generated(&root, &note, &render(&cfg, &transcript).unwrap()).unwrap();
+        let found = voices(&root, &note);
+        assert!(found.len() == 2 && found[0]["share"] == 67.0 && found[1]["name"] == "Speaker 2", "{found:?}");
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        name_voices(&root, &note, &[pair("Speaker 2", " Asha  Rao "), pair("Speaker 1", "")]).unwrap();
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(text.contains("Asha Rao: Thank you") && text.contains("Asha Rao: We decided to keep") && !text.contains("Speaker 2") && text.contains("Speaker 1: Good"), "{text}");
+        assert!(!is_edited(&root, &note));
+        assert_eq!(renamed(&root, &note, &transcript.voices), [pair("Speaker 2", "Asha Rao")]);
+        assert!(name_voices(&root, &note, &[pair("Speaker 1", "a: b")]).is_err());
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn paths_cannot_leave_the_notes_folder() {
         let root = Path::new("C:/notes");
         assert!(resolve(root, "A/b.md").is_ok());
@@ -596,13 +913,46 @@ mod tests {
         assert_eq!(save_generated(&root, &note, "# Trees\nv4").unwrap(), beside);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "# Trees\nmine");
 
+        // The other documents go where the note goes.
+        exporter::save(&documents_place(&root, &note).unwrap(), r#"{"sheet":{"text":"short"}}"#).unwrap();
         let moved = relocate(&root, &note, "Exam/../DSA", "Heaps: all").unwrap();
+        assert_eq!(documents(&root, &moved)["sheet"]["text"], "short");
+        // So does what the user adds, and it leaves the documents alone.
+        keep(&root, &moved, "star", &true.into()).unwrap();
+        keep(&root, &moved, "marks", &serde_json::json!([{ "quote": "root" }])).unwrap();
+        assert!(keep(&root, &moved, "sheet", &true.into()).is_err());
+        let entry = list(&root, "").into_iter().find(|e| root.join(&e.path) == moved).unwrap();
+        assert!(entry.starred && entry.marks == 1);
+        keep(&root, &moved, "star", &serde_json::Value::Null).unwrap();
+        assert!(!documents(&root, &moved).contains_key("star") && documents(&root, &moved).contains_key("sheet"));
+        let day = 24 * 60 * 60;
+        assert_eq!(rate_card(&root, &moved, "Heap?", true, 100).unwrap(), 100 + day);
+        assert_eq!(rate_card(&root, &moved, "Heap?", true, 100).unwrap(), 100 + 3 * day);
+        assert_eq!(rate_card(&root, &moved, "Heap?", false, 100).unwrap(), 100);
+        assert!(documents(&root, &note).is_empty());
         assert!(moved.ends_with("Exam/Untitled/DSA/Heaps all.md"), "{moved:?}");
         assert!(relocate(&root, &moved, "CS", "Trees (updated)").is_err(), "name is taken");
         rewrite(&cfg, &moved).unwrap();
         let text = std::fs::read_to_string(&moved).unwrap();
         assert!(text.starts_with("# Heaps: all\n") && text.contains("the root is the largest"));
         assert!(!is_edited(&root, &moved));
+        // Plain notes wait for a model, and its notes for the other documents.
+        let wanted = |note: &Path| missing(&root).into_iter().find(|(n, _)| n == note).map(|(_, names)| names);
+        assert_eq!(wanted(&moved), None, "too little was said");
+        let text = "Every insertion bubbles up and takes logarithmic time. ".repeat(6);
+        let transcript = transcript_of(&root, &moved).unwrap();
+        let mut lines = std::fs::read_to_string(&transcript).unwrap();
+        lines.push_str(&format!("[9.00 --> 30.00] {text}\n"));
+        std::fs::write(&transcript, lines).unwrap();
+        assert_eq!(wanted(&moved), Some(vec![NOTES]));
+        write_with_twin(&root, &moved, "# Heaps\n- **Written by:** m\n\n## A\n- b\n").unwrap();
+        assert_eq!(wanted(&moved), Some(vec!["simple", "quiz"]));
+        let quiz = r#"{"sheet":{},"simple":{},"quiz":{"questions":[{"question":"Q?","options":["a","b"],"answer":1,"why":"So."}]},"cards":{"Q?":{"known":2,"due":7}}}"#;
+        exporter::save(&documents_place(&root, &moved).unwrap(), quiz).unwrap();
+        let card = &all_cards(&root)[0];
+        assert!(card["front"] == "Q?" && card["back"] == "b. So." && card["due"] == 7, "{card}");
+        assert_eq!(wanted(&moved), None);
+        assert_eq!((due_cards(&root, 6), due_cards(&root, 7)), (0, 1));
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }

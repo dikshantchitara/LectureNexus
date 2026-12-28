@@ -206,6 +206,11 @@ pub fn remove(service: &str, place: Option<usize>, masked: &str) -> Result<()> {
     store(service, &keys)
 }
 
+/// Removes every key from this PC.
+pub fn forget_all() -> Result<()> {
+    service::SERVICES.iter().try_for_each(|s| store(s, &[]))
+}
+
 /// What the page shows about each service.
 pub fn describe() -> Vec<Value> {
     let describe = |s: &Service| {

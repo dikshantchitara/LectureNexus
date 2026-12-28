@@ -2,6 +2,7 @@
 
 use crate::app::Signal;
 use crate::film::targets::Target;
+use crate::documents;
 use crate::library;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -39,9 +40,12 @@ impl AppWindow {
         web_data: PathBuf,
         library: Arc<Mutex<PathBuf>>,
     ) -> Result<Self> {
+        // Roomy, but never larger than a small screen.
+        let screen = target.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor()));
+        let (width, height) = screen.map_or((1280.0, 820.0), |s| (s.width * 0.92, s.height * 0.88));
         let window = WindowBuilder::new()
             .with_title("LectureNexus")
-            .with_inner_size(LogicalSize::new(1120.0, 760.0))
+            .with_inner_size(LogicalSize::new(width.min(1360.0), height.min(860.0)))
             .with_min_inner_size(LogicalSize::new(720.0, 540.0))
             .with_theme(Some(Theme::Dark))
             .with_background_color(BOARD)
@@ -96,6 +100,7 @@ fn serve(path: &str) -> Option<Response<Cow<'static, [u8]>>> {
         "/" => ("text/html; charset=utf-8", include_bytes!("ui/index.html")),
         "/style.css" => ("text/css; charset=utf-8", include_bytes!("ui/style.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/app.js")),
+        "/tools.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/tools.js")),
         "/favicon.ico" => ("image/x-icon", include_bytes!("icons/app.ico")),
         "/anek-latin.woff2" => ("font/woff2", include_bytes!("ui/anek-latin.woff2")),
         _ => return None,
@@ -113,6 +118,12 @@ fn media(root: &Path, request: &Request<Vec<u8>>) -> Result<Response<Vec<u8>>> {
     let whole = |kind: &str, body| Ok(Response::builder().header("Content-Type", kind).body(body)?);
     let (kind, name) = path.trim_start_matches('/').split_once('/').context("Unknown address")?;
     match kind {
+        // A page of a document, as in "/page/3/Folder/Book.md".
+        "page" => {
+            let (page, name) = name.split_once('/').context("Unknown address")?;
+            let original = library::original_of(&library::resolve(root, name)?).context("The document is gone")?;
+            whole("image/png", documents::picture(&original, page.parse()?)?)
+        }
         "picture" => whole("image/bmp", name.parse::<Target>()?.picture()?),
         "subtitles" => {
             let note = library::resolve(root, name)?;

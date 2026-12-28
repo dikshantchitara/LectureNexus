@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,13 @@ pub struct Config {
     pub autosave_minutes: u64,
     pub threads: usize,
     pub silence_rms: f32,
+    /// Whether the voices in a meeting are told apart.
+    pub speakers: bool,
+    pub reminders: bool,
+    pub updates: bool,
+    pub update_address: String,
+    /// Whether Windows shows notifications.
+    pub notifications: bool,
     pub models: BTreeMap<String, PathBuf>,
     pub folder: Folder,
     pub notion: Notion,
@@ -143,6 +151,7 @@ pub struct Hotkeys {
     pub pause: String,
     pub export: String,
     pub mark: String,
+    pub open: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -207,20 +216,29 @@ impl Config {
     /// The model file for a language.
     pub fn find_model(&self, language: &str) -> Result<PathBuf> {
         let wanted = self.models.get(language).context("There is no model for this language")?;
-        let exe = std::env::current_exe()?;
-        exe.ancestors()
-            .skip(1)
-            .map(|dir| dir.join(wanted))
-            .chain([wanted.clone()])
-            .find(|p| p.is_file())
-            .or_else(|| unpack_model(wanted))
-            .with_context(|| {
-                format!(
-                    "Speech model not found: {}. Put it in the \"models\" folder next to {}.",
-                    wanted.display(),
-                    exe.file_name().unwrap_or_default().display()
-                )
-            })
+        find_file(wanted).or_else(|| unpack_model(wanted)).with_context(|| missing(wanted))
+    }
+}
+
+/// Looks next to the exe, in the folders above it, and in the current folder.
+fn find_file(wanted: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let places = exe.ancestors().skip(1).map(|dir| dir.join(wanted)).chain([wanted.to_owned()]);
+    places.into_iter().find(|p| p.is_file())
+}
+
+fn missing(wanted: &Path) -> String {
+    format!("A model is missing: {}. Put it in the \"models\" folder next to the app.", wanted.display())
+}
+
+/// The model that tells voices apart.
+pub fn voice_model() -> Result<Cow<'static, [u8]>> {
+    #[cfg(feature = "bundled")]
+    return Ok(Cow::Borrowed(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/models/campplus.onnx"))));
+    #[cfg(not(feature = "bundled"))]
+    {
+        let wanted = Path::new("models/campplus.onnx");
+        Ok(Cow::Owned(std::fs::read(find_file(wanted).with_context(|| missing(wanted))?)?))
     }
 }
 

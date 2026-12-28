@@ -61,7 +61,7 @@ impl NoteEngine {
         let transcript = clean_all(segments);
         let sentences = text::sentences(&transcript);
         let hinglish = text::is_hinglish(sentences.iter().map(|s| s.text.as_str()));
-        let tokens: Vec<_> = sentences.iter().map(|s| text::tokens(&s.text, hinglish)).collect();
+        let tokens: Vec<_> = sentences.iter().map(|s| text::tokens(text::without_speaker(&s.text), hinglish)).collect();
         let cues: Vec<_> = sentences.iter().map(|s| self.cues.detect(&s.text)).collect();
         let terms = keywords::extract(&tokens, MAX_TERMS);
 
@@ -115,6 +115,23 @@ impl NoteEngine {
             topics,
             transcript,
         }
+    }
+}
+
+impl Notes {
+    /// Says who is speaking also where a line was picked from the middle of what they said.
+    pub fn with_speakers(mut self, voices: &[String]) -> Self {
+        let speaker = |text: &str| Some(text.split_once(": ")?.0).filter(|who| voices.iter().any(|v| v == who)).map(str::to_owned);
+        let begins: Vec<(f64, String)> =
+            self.transcript.iter().filter_map(|s| Some((s.start, speaker(&s.text)?))).collect();
+        let points = self.topics.iter_mut().flat_map(|t| &mut t.points);
+        for s in points.chain(&mut self.decisions).chain(&mut self.actions) {
+            let before = begins.partition_point(|(start, _)| *start <= s.start + 0.01);
+            if let (None, Some((_, who))) = (speaker(&s.text), before.checked_sub(1).map(|n| &begins[n])) {
+                s.text = format!("{who}: {}", s.text);
+            }
+        }
+        self
     }
 }
 

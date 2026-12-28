@@ -4,6 +4,7 @@ pub mod file;
 mod gate;
 mod resampler;
 pub mod soundtrack;
+pub mod voices;
 
 use anyhow::Result;
 use chunker::{AudioChunk, Chunker, RATE};

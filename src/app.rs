@@ -9,40 +9,46 @@ use crate::connect::{self, credentials};
 use crate::engine::Engine;
 use crate::events::{Emit, Event, Line};
 use crate::film::cut;
+use crate::film::tabs;
 use crate::film::targets::{self, Target};
+use crate::documents;
 use crate::import;
+use crate::install;
+use crate::update;
 use crate::library;
 use crate::session::Segment;
 use crate::study;
 use crate::media::Video;
+use crate::notices::{Kind, Notices, Toaster};
 use crate::window::AppWindow;
 use anyhow::{Context, Result, anyhow, bail};
-use crossbeam_channel::{Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event as LoopEvent, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::WindowExtWindows;
+use tao::window::Fullscreen;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CreateEventW, GetCurrentProcess, GetCurrentThread, INFINITE,
     NORMAL_PRIORITY_CLASS, SetEvent, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
 /// As many as fit across the page.
@@ -58,6 +64,10 @@ pub enum Signal {
     Hotkey(u32),
     Menu(String),
     Show,
+    /// A notification was clicked, perhaps about a note.
+    Open(Option<String>),
+    /// Another version was started and wants to take over.
+    Leave,
     /// The page has played its closing animation, or did not answer in time.
     CloseWindow,
     /// The notes are written and the app may end.
@@ -87,9 +97,10 @@ fn next_phase(phase: Phase, cmd: Cmd) -> Option<Phase> {
     }
 }
 
-/// `config` is a settings file given on the command line. Each one is an app of its own.
-pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
-    let Some(show_requests) = claim_instance(config)? else { return Ok(()) };
+/// `config` is a settings file given on the command line. Each one is an app of its own. `hidden` starts
+/// without a window.
+pub fn run(settings: &Settings, config: Option<&Path>, hidden: bool) -> Result<()> {
+    let Some(instance) = claim_instance(config)? else { return Ok(()) };
     let web_data = match config {
         Some(file) => std::path::absolute(file)?.with_extension("window"),
         None => config::project_dirs()?.data_local_dir().join("window"),
@@ -128,8 +139,15 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
     let f = forward.clone();
     std::thread::Builder::new().name("instance".into()).spawn(move || {
         // SAFETY: the event handle stays open for the life of the process.
-        while unsafe { WaitForSingleObject(show_requests as _, INFINITE) } == 0 {
+        while unsafe { WaitForSingleObject(instance.show as _, INFINITE) } == 0 {
             f(Signal::Show);
+        }
+    })?;
+    let f = forward.clone();
+    std::thread::Builder::new().name("handover".into()).spawn(move || {
+        // SAFETY: as above.
+        while unsafe { WaitForSingleObject(instance.leave as _, INFINITE) } == 0 {
+            f(Signal::Leave);
         }
     })?;
 
@@ -141,7 +159,7 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = bounded(capture::CHANNEL_CAPACITY);
         let (cmds, cmd_rx) = bounded(16);
-        let (exports, export_rx) = unbounded::<PathBuf>();
+        let (exports, export_rx) = unbounded::<Task>();
         scope.spawn(|| {
             let mut engine = Engine::new(settings, &emit);
             engine.keep_up = true;
@@ -157,14 +175,40 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
         let root = settings.get().output_dir.clone();
         scope.spawn(move || library::rescue(&root, capture::FILMING));
         // One at a time, so that two saves of a note cannot race each other.
-        scope.spawn(|| {
-            for note in export_rx {
-                let note = match auto_study(&settings.get(), &note, &emit) {
+        let report = &emit;
+        scope.spawn(move || {
+            let emit = report;
+            let mut tried = Tried::default();
+            let mut daily = Daily::default();
+            loop {
+                let note = match export_rx.recv_timeout(TRY_AGAIN) {
+                    Ok(Task::Finished(note)) => note,
+                    Ok(task) => {
+                        if matches!(task, Task::Retry) {
+                            tried = Tried::default();
+                        }
+                        daily.remind(settings, emit);
+                        catch_up(settings, &export_rx, &mut tried, emit);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        daily.remind(settings, emit);
+                        // What failed gets a few more chances, the service may be back.
+                        if tried.rounds < 3 {
+                            tried = Tried { rounds: tried.rounds + 1, ..Tried::default() };
+                        }
+                        catch_up(settings, &export_rx, &mut tried, emit);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                let note = match auto_study(&settings.get(), &note, emit) {
                     Ok(note) => note,
                     Err(e) => {
                         tracing::error!("No language model can help: {e:#}");
                         let text = format!("The plain notes are saved, but the AI ones failed: {e:#}");
                         emit(Event::Problem { text });
+                        tried.jobs.insert((note.clone(), library::NOTES));
                         note
                     }
                 };
@@ -172,10 +216,23 @@ pub fn run(settings: &Settings, config: Option<&Path>) -> Result<()> {
                     tracing::error!("Cannot send to Notion: {e:#}");
                     emit(Event::Problem { text: format!("Cannot send to Notion: {e:#}") });
                 }
+                catch_up(settings, &export_rx, &mut tried, emit);
             }
         });
+        // Older recordings may miss something too.
+        let _ = exports.send(Task::Look);
 
         let mut app = App::new(settings, cmds, exports, proxy, web_data)?;
+        if !hidden {
+            // Opens the window as soon as the event loop runs.
+            let _ = app.proxy.send_event(Signal::Show);
+        }
+        app.welcome();
+        // The version before this one needs a moment to end.
+        std::thread::spawn(|| {
+            std::thread::sleep(HANDOVER * 2);
+            install::tidy_up();
+        });
         event_loop.run_return(|event, target, flow| {
             *flow = match app.handle(event, target) {
                 Next::Wait => ControlFlow::Wait,
@@ -203,27 +260,207 @@ fn work_in_background() {
     }
 }
 
-/// Makes this the only running copy. If one runs already, asks it to show its window.
-fn claim_instance(config: Option<&Path>) -> Result<Option<usize>> {
-    // Backslashes are not allowed in the name.
-    let own = config.map(|c| c.display().to_string().replace(['\\', '/'], "."));
-    let name = format!("LectureNexus.Show{}\0", own.unwrap_or_default());
-    let name: Vec<u16> = name.encode_utf16().collect();
-    // SAFETY: `name` is NUL-terminated and outlives the call. The handle stays open on purpose,
-    // because it is what marks the app as running.
-    unsafe {
+/// The events that other copies of the app wake this one with. They stay open on purpose, because
+/// they mark it as running.
+struct Instance {
+    show: usize,
+    leave: usize,
+}
+
+/// How long an older version may take to end.
+const HANDOVER: Duration = Duration::from_secs(12);
+
+/// Opens an event that all copies of the app know, and tells whether another one has it already.
+/// `own` is empty, or belongs to a settings file.
+fn open_event(what: &str, own: &str) -> Result<(usize, bool)> {
+    let name: Vec<u16> = format!("LectureNexus.{what}{own}\0").encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let (event, exists) = unsafe {
         let event = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
-        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
-        if event.is_null() {
-            bail!("Cannot start: {}", std::io::Error::last_os_error());
-        }
-        if exists {
-            // Windows only lets the program the user just started bring a window forward.
+        (event, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    if event.is_null() {
+        bail!("Cannot start: {}", std::io::Error::last_os_error());
+    }
+    Ok((event as usize, exists))
+}
+
+/// Asks a running copy to end, and waits for it. Both events must be open. Returns a new "Show" event,
+/// and whether the copy still runs.
+fn send_away(leave: usize, mut show: usize, own: &str) -> Result<(usize, bool)> {
+    let mut runs = true;
+    // SAFETY: the event is open.
+    unsafe { SetEvent(leave as _) };
+    let start = Instant::now();
+    while runs && start.elapsed() < HANDOVER {
+        // SAFETY: `show` is open, and not used any more after this.
+        unsafe { CloseHandle(show as _) };
+        std::thread::sleep(Duration::from_millis(150));
+        (show, runs) = open_event("Show", own)?;
+    }
+    Ok((show, runs))
+}
+
+/// Ends a running app, and returns false if it has something to finish first.
+pub fn ask_to_leave() -> Result<bool> {
+    let (show, runs) = open_event("Show", "")?;
+    let (leave, _) = open_event("Leave", "")?;
+    // They close when this process ends, which is soon.
+    Ok(!runs || !send_away(leave, show, "")?.1)
+}
+
+/// Makes this the only running copy. The same version is asked to show its window if it runs
+/// already, and another version to make room, so that an update does not open the old one.
+fn claim_instance(config: Option<&Path>) -> Result<Option<Instance>> {
+    // Backslashes are not allowed in the name.
+    let own = config.map(|c| c.display().to_string().replace(['\\', '/'], ".")).unwrap_or_default();
+    let open = |what: &str| open_event(what, &own);
+    let version = concat!("Version.", env!("CARGO_PKG_VERSION"));
+    let (same, is_same) = open(version)?;
+    let (mut show, mut runs) = open("Show")?;
+    // Versions before 0.4.0 do not listen for this.
+    let (leave, listens) = open("Leave")?;
+    if runs && !is_same && listens {
+        tracing::info!("Asking another version to make room");
+        (show, runs) = send_away(leave, show, &own)?;
+    }
+    if runs {
+        // SAFETY: plain Win32 calls, the event is open. Windows only lets the program the user just
+        // started bring a window forward.
+        unsafe {
             AllowSetForegroundWindow(ASFW_ANY);
-            SetEvent(event);
-            return Ok(None);
+            SetEvent(show as _);
         }
-        Ok(Some(event as usize))
+        if !is_same {
+            crate::error_box(
+                "Another version of LectureNexus is still running, and it may be recording. \
+                 Right-click its icon near the clock, choose Quit, and open this one again.",
+            );
+        }
+        return Ok(None);
+    }
+    // Stays open for the life of the process.
+    let _ = same;
+    Ok(Some(Instance { show, leave }))
+}
+
+/// Work for the thread that has notes written.
+enum Task {
+    /// A recording is finished.
+    Finished(PathBuf),
+    /// There may be time for what is missing.
+    Look,
+    /// The same, and what failed may work now, for example with a new key.
+    Retry,
+}
+
+/// How long to wait before what failed is tried again.
+const TRY_AGAIN: Duration = Duration::from_secs(15 * 60);
+/// After this many failures in a row the service is given a rest.
+const FAILURES: usize = 3;
+
+/// What the user hears about once a day.
+#[derive(Default)]
+struct Daily {
+    cards: Option<chrono::NaiveDate>,
+    update: Option<chrono::NaiveDate>,
+}
+
+impl Daily {
+    fn remind(&mut self, settings: &Settings, emit: &Emit) {
+        let cfg = settings.get();
+        // Nobody wants to hear about cards in the middle of a lecture.
+        if RECORDING.load(Ordering::Relaxed) || QUITTING.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = chrono::Local::now();
+        let today = Some(now.date_naive());
+        if cfg.reminders && self.cards != today {
+            let count = library::due_cards(&cfg.output_dir, now.timestamp());
+            if count > 0 {
+                self.cards = today;
+                emit(Event::CardsDue { count });
+            }
+        }
+        if cfg.updates && self.update != today {
+            self.update = today;
+            match update::check(&cfg.update_address) {
+                Ok(Some(release)) => emit(Event::UpdateFound { version: release.version }),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("Cannot look for updates: {e:#}"),
+            }
+        }
+    }
+}
+
+/// What failed lately, so that it is not tried without end.
+#[derive(Default)]
+struct Tried {
+    jobs: HashSet<(PathBuf, &'static str)>,
+    rounds: usize,
+}
+
+/// Has everything written that recordings still miss: their notes, and the documents that are made
+/// from them. Works one by one, and makes room as soon as a recording starts or is finished.
+fn catch_up(settings: &Settings, tasks: &Receiver<Task>, tried: &mut Tried, emit: &Emit) {
+    let mut failures = 0;
+    loop {
+        let cfg = settings.get();
+        let wanted = cfg.exam_notes.auto_write && writer::is_available(&cfg.exam_notes);
+        let stop = QUITTING.load(Ordering::Relaxed) || RECORDING.load(Ordering::Relaxed) || import::is_running();
+        if !wanted || stop || !tasks.is_empty() || failures == FAILURES {
+            break;
+        }
+        // Somebody is waiting for theirs.
+        if ASKED.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let missing = library::missing(&cfg.output_dir);
+        let is_new = |note: &Path, name| !tried.jobs.contains(&(note.to_owned(), name));
+        let left = missing.iter().filter(|(note, names)| names.iter().any(|n| is_new(note, *n))).count();
+        let next = missing.iter().find_map(|(note, names)| Some((note, *names.iter().find(|n| is_new(note, **n))?)));
+        let Some((note, name)) = next else { break };
+        let is_last = missing.iter().any(|(n, names)| n == note && names.iter().filter(|n| is_new(note, **n)).count() == 1);
+        emit(Event::Waiting { left });
+        let made = match name {
+            library::NOTES => write_with_model(&cfg, note, None, emit).map(drop),
+            _ => make_document(&cfg, note, name, "", emit).map(drop),
+        };
+        match made {
+            Ok(()) => {
+                failures = 0;
+                // The documents are announced together.
+                if name != library::NOTES && is_last {
+                    emit(Event::Written { path: note.clone(), name: ALL.into() });
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Cannot write {name} for {}: {e:#}", note.display());
+                emit(Event::NotWritten { path: note.clone(), name: name.into(), text: format!("{e:#}"), asked: false });
+                failures += 1;
+                tried.jobs.insert((note.clone(), name));
+            }
+        }
+    }
+    emit(Event::Waiting { left: 0 });
+}
+
+/// The name for all documents that are written without being asked for.
+const ALL: &str = "all";
+
+/// What the names of the documents mean to the user.
+fn document_name(name: &str) -> &str {
+    match name {
+        library::NOTES => "AI notes",
+        ALL => "AI documents",
+        "sheet" => "Cheat sheet",
+        "simple" => "Simple explanation",
+        "quiz" => "Quiz",
+        "email" => "Follow-up email",
+        "article" => "Article",
+        "translate" => "Translation",
+        _ => "Document",
     }
 }
 
@@ -254,7 +491,7 @@ struct App<'a> {
     settings: &'a Settings,
     cmds: Sender<Cmd>,
     /// Finished notes on their way to a language model and Notion.
-    exports: Sender<PathBuf>,
+    exports: Sender<Task>,
     proxy: EventLoopProxy<Signal>,
     web_data: PathBuf,
     data_dir: PathBuf,
@@ -277,27 +514,42 @@ struct App<'a> {
     levels_missed: bool,
     recorded: Duration,
     recording_since: Option<Instant>,
+    /// Recordings that something is still written for.
+    waiting: usize,
+    notices: Notices,
+    toaster: Toaster,
+    /// What a model writes right now, as the message for the page, and since when.
+    work: Option<(Value, Instant)>,
+    /// The file that is being turned into notes, in the same way.
+    importing: Option<Value>,
+    /// What the page opens as soon as it can.
+    wanted: Option<String>,
 }
 
 impl<'a> App<'a> {
     fn new(
         settings: &'a Settings,
         cmds: Sender<Cmd>,
-        exports: Sender<PathBuf>,
+        exports: Sender<Task>,
         proxy: EventLoopProxy<Signal>,
         web_data: PathBuf,
     ) -> Result<Self> {
         let shortcuts = Shortcuts::new(&settings.get().hotkeys)?;
+        let clicks = Mutex::new(proxy.clone());
+        let on_click = Arc::new(move |note| {
+            let _ = clicks.lock().unwrap().send_event(Signal::Open(note));
+        });
         Ok(Self {
+            notices: Notices::load(web_data.with_extension("notices.json")),
+            toaster: Toaster::new(config::project_dirs()?.data_local_dir(), on_click),
+            work: None,
+            importing: None,
+            wanted: None,
             settings,
             cmds,
             exports,
             web_data,
-            // Opens the window as soon as the event loop runs.
-            data_dir: {
-                let _ = proxy.send_event(Signal::Show);
-                config::project_dirs()?.data_local_dir().to_owned()
-            },
+            data_dir: config::project_dirs()?.data_local_dir().to_owned(),
             proxy,
             library: Arc::new(Mutex::new(settings.get().output_dir.clone())),
             target: Target::default(),
@@ -321,7 +573,55 @@ impl<'a> App<'a> {
             levels_missed: false,
             recorded: Duration::ZERO,
             recording_since: None,
+            waiting: 0,
         })
+    }
+
+    /// Tells the user that the app runs, and what works while its window is closed.
+    fn welcome(&mut self) {
+        let start = self.shortcuts.keys("start");
+        let text = match start {
+            Some(keys) => format!("It stays near the clock. {keys} starts a recording at any time."),
+            None => "It stays near the clock, also when its window is closed.".into(),
+        };
+        self.notify(Kind::Info, "LectureNexus is running", &text, None, true);
+        let taken = self.shortcuts.taken.join(", ");
+        if !taken.is_empty() {
+            let text = format!("Another program uses {taken}. Choose other keys under Settings.");
+            self.notify(Kind::Problem, "A shortcut does not work", &text, None, false);
+        }
+    }
+
+    /// Keeps a notice for the panel. Windows shows it too if it is `loud`, or if nobody is looking
+    /// at the window.
+    fn notify(&mut self, kind: Kind, title: &str, text: &str, note: Option<String>, loud: bool) {
+        if !self.notices.add(kind, title, text, note.clone()) {
+            return;
+        }
+        self.send(&json!({ "type": "notices", "list": self.notices.list() }));
+        self.toast(title, text, note, loud);
+    }
+
+    fn toast(&mut self, title: &str, text: &str, note: Option<String>, loud: bool) {
+        // SAFETY: plain Win32 call.
+        let front = unsafe { GetForegroundWindow() } as isize;
+        let is_seen = self.window.as_ref().is_some_and(|w| w.window.hwnd() == front);
+        // They would be part of a video of the screen.
+        let on_film = self.live.phase == Phase::Recording
+            && self.live.make.video()
+            && matches!(self.target, Target::Screen(_));
+        if self.settings.get().notifications && (loud || !(is_seen || on_film)) {
+            // What the recorder does replaces what it did before.
+            let tag = if loud { "recorder" } else { "" };
+            self.toaster.show(title, text, tag, note);
+        }
+    }
+
+    /// Opens a note on the page, now or when there is one.
+    fn open_note(&mut self) {
+        if let Some(path) = self.wanted.take() {
+            self.send(&json!({ "type": "open", "path": path }));
+        }
     }
 
     fn handle(&mut self, event: LoopEvent<Signal>, target: &EventLoopWindowTarget<Signal>) -> Next {
@@ -329,16 +629,36 @@ impl<'a> App<'a> {
             // The recording goes on in the tray.
             LoopEvent::WindowEvent { event: WindowEvent::CloseRequested, .. } => self.close_window(),
             LoopEvent::UserEvent(signal) => match signal {
-                Signal::Finished => return Next::Exit,
+                Signal::Finished => {
+                    let text = "Nothing is recorded any more, and the shortcuts are off.";
+                    self.notify(Kind::Info, "LectureNexus has stopped", text, None, true);
+                    return Next::Exit;
+                }
                 Signal::Show => self.show(target),
+                Signal::Open(note) => {
+                    let is_open = self.window.is_some() && !self.closing;
+                    self.wanted = note;
+                    self.show(target);
+                    // A new page says when it is ready.
+                    if is_open {
+                        self.open_note();
+                    }
+                }
+                // A recording is never cut short for an update.
+                Signal::Leave if self.live.phase == Phase::Idle && !import::is_running() => {
+                    self.act("quit", "another version that was started");
+                }
+                Signal::Leave => {}
                 Signal::CloseWindow if self.closing => self.drop_window(),
                 Signal::CloseWindow => {}
                 Signal::Worker(event) => self.worker_event(event),
                 Signal::Reply(reply) => self.send(&reply),
                 Signal::Request(text) => self.request(&text),
                 Signal::Hotkey(id) => {
-                    if let Some(action) = self.shortcuts.action(id) {
-                        self.act(action, "a shortcut");
+                    match self.shortcuts.action(id) {
+                        Some("open") => self.show(target),
+                        Some(action) => self.act(action, "a shortcut"),
+                        None => {}
                     }
                 }
                 Signal::Menu(id) if id == Tray::OPEN => self.show(target),
@@ -357,7 +677,7 @@ impl<'a> App<'a> {
         self.send(&json!({ "type": "closing" }));
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(900));
+            std::thread::sleep(Duration::from_millis(3000));
             let _ = proxy.send_event(Signal::CloseWindow);
         });
     }
@@ -424,6 +744,7 @@ impl<'a> App<'a> {
             // Nothing is left that could report back.
             let _ = self.proxy.send_event(Signal::Finished);
         }
+        self.tell_recorder(cmd);
         if cmd == Cmd::Mark {
             // The page and the shortcut show that it worked.
             return self.send(&json!({ "type": "marked" }));
@@ -451,10 +772,42 @@ impl<'a> App<'a> {
             self.recording_since = Some(Instant::now());
         }
         self.live.phase = next;
+        if next == Phase::Recording {
+            RECORDING.store(true, Ordering::Relaxed);
+        }
         if next == Phase::Quitting {
             self.window = None;
         }
         self.refresh();
+    }
+
+    /// Says what the recorder does, for those who used a shortcut or the tray.
+    fn tell_recorder(&mut self, cmd: Cmd) {
+        let press = |keys: Option<&str>, what: &str| keys.map(|k| format!(" {k} {what}.")).unwrap_or_default();
+        let (title, text) = match cmd {
+            Cmd::Start(_) if self.live.phase == Phase::Paused => ("Recording goes on", String::new()),
+            Cmd::Start(_) => {
+                let what = match self.settings.get().make {
+                    Make::Notes => "Notes are written while you listen.",
+                    Make::Both => "The picture and the sound are recorded, and notes are written.",
+                    Make::Video => "The picture and the sound are recorded.",
+                };
+                ("Recording started", what.to_owned() + &press(self.shortcuts.keys("pause"), "pauses it"))
+            }
+            Cmd::Pause => ("Recording paused", press(self.shortcuts.keys("start"), "goes on").trim().to_owned()),
+            Cmd::Finish => ("Recording finished", "The last words are being written down.".into()),
+            // These are only worth a word when the window cannot show them.
+            Cmd::Mark => return self.toast("Moment marked", "It gets its own place in the notes.", None, false),
+            Cmd::Save => return self.toast("Saving the notes", "The recording goes on.", None, false),
+            _ => return,
+        };
+        self.notify(Kind::Info, title, &text, None, true);
+    }
+
+    /// The path for the page, and the name to show, of a note or video.
+    fn name_of(&self, path: &Path) -> (String, String) {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        (relative(&self.settings.get().output_dir, path), name)
     }
 
     fn worker_event(&mut self, event: Event) {
@@ -499,6 +852,7 @@ impl<'a> App<'a> {
                 return self.refresh();
             }
             Event::Problem { text } => {
+                self.notify(Kind::Problem, "Please look at this", text, None, false);
                 self.live.problem = Some(text.clone());
                 return self.refresh();
             }
@@ -512,12 +866,64 @@ impl<'a> App<'a> {
                 self.send(&json!({ "type": "begin" }));
                 return self.refresh();
             }
-            Event::Downloading { .. } | Event::Tested { .. } | Event::Importing { .. } => {}
-            Event::Studying { path, on, percent } => {
-                let path = relative(&self.settings.get().output_dir, path);
-                return self.send(
-                    &json!({ "type": "studying", "path": path, "on": on, "percent": percent }),
-                );
+            Event::Importing { name, .. } => {
+                self.importing = (!name.is_empty()).then(|| serde_json::to_value(&event).unwrap_or_default());
+            }
+            Event::CardsDue { count } => {
+                let title = "Cards to revise";
+                if !self.notices.said_today(title) {
+                    let text = match count {
+                        1 => "One card that you learned is due again.".to_owned(),
+                        n => format!("{n} cards that you learned are due again. A few minutes are enough."),
+                    };
+                    self.notify(Kind::Info, title, &text, Some("#revise".into()), true);
+                }
+                return;
+            }
+            Event::UpdateFound { version } => {
+                let title = "A new version is ready";
+                if !self.notices.said_today(title) {
+                    let text = format!("LectureNexus {version} can be installed under Settings.");
+                    self.notify(Kind::Info, title, &text, Some("#settings".into()), true);
+                }
+                return;
+            }
+            Event::Downloading { .. } | Event::Tested { .. } | Event::Updating { .. } => {}
+            Event::Studying { path, on, done, steps } => {
+                let (path, _) = self.name_of(path);
+                let message = json!({ "type": "studying", "path": path, "on": on, "done": done, "steps": steps });
+                self.work = on.then(|| (message.clone(), Instant::now()));
+                return self.send(&message);
+            }
+            Event::Making { path, name, on } => {
+                let (path, _) = self.name_of(path);
+                let message = json!({ "type": "making", "path": path, "name": name, "on": on });
+                self.work = on.then(|| (message.clone(), Instant::now()));
+                return self.send(&message);
+            }
+            Event::Written { path, name } => {
+                let (path, title) = self.name_of(path);
+                let ready = if name == ALL { "are ready" } else if name == library::NOTES { "are written" } else { "is ready" };
+                let text = format!("{} {ready}", document_name(name));
+                return self.notify(Kind::Done, &text, &title, Some(path), false);
+            }
+            Event::NotWritten { path, name, text, asked } => {
+                let (path, title) = self.name_of(path);
+                let what = format!("Could not write: {}", document_name(name).to_lowercase());
+                let text = format!("{title}. {text}");
+                if *asked {
+                    return self.notify(Kind::Problem, &what, &text, Some(path), false);
+                }
+                // It is tried again later, so the list is enough.
+                self.notices.add(Kind::Problem, &what, &text, Some(path));
+                return self.send(&json!({ "type": "notices", "list": self.notices.list() }));
+            }
+            Event::Waiting { left } => self.waiting = *left,
+            // The next one may have started already.
+            Event::Ended => {
+                RECORDING.store(self.live.phase != Phase::Idle, Ordering::Relaxed);
+                let _ = self.exports.send(Task::Look);
+                return;
             }
             Event::Lines { lines } => self.lines.extend(lines.iter().cloned()),
             Event::Saved { path, finished } => {
@@ -531,8 +937,13 @@ impl<'a> App<'a> {
                     self.live.problem = Some(format!("Cannot copy the note: {e:#}"));
                     self.refresh();
                 }
+                if *finished {
+                    let (link, title) = self.name_of(path);
+                    let what = if is_note { "Notes saved" } else { "Video saved" };
+                    self.notify(Kind::Done, what, &title, Some(link), false);
+                }
                 if *finished && is_note {
-                    let _ = self.exports.send(path.clone());
+                    let _ = self.exports.send(Task::Finished(path.clone()));
                 }
                 let path = relative(&cfg.output_dir, path);
                 return self
@@ -593,7 +1004,33 @@ impl<'a> App<'a> {
                 }
                 self.send_all_levels();
                 self.refresh();
+                self.send(&json!({ "type": "notices", "list": self.notices.list() }));
+                if let Some((work, since)) = &self.work {
+                    let mut work = work.clone();
+                    work["seconds"] = since.elapsed().as_secs_f64().into();
+                    self.send(&work);
+                }
+                if let Some(importing) = &self.importing {
+                    self.send(importing);
+                }
+                self.open_note();
                 self.describe_settings()
+            }
+            "noticesSeen" => {
+                self.notices.mark_seen();
+                Ok(Value::Null)
+            }
+            "clearNotices" => {
+                self.notices.clear();
+                self.send(&json!({ "type": "notices", "list": [] }));
+                Ok(Value::Null)
+            }
+            "fullscreen" => {
+                let on = args["on"].as_bool().unwrap_or(false);
+                if let Some(window) = &self.window {
+                    window.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+                }
+                Ok(Value::Null)
             }
             "closed" => {
                 let _ = self.proxy.send_event(Signal::CloseWindow);
@@ -605,10 +1042,9 @@ impl<'a> App<'a> {
                 Ok(Value::Null)
             }
             "settings" => self.change_settings(args),
-            "choose" => args["id"].as_str().unwrap_or_default().parse().map(|target| {
-                self.target = target;
-                Value::Null
-            }),
+            "startAtSignIn" => {
+                install::start_at_sign_in(args["on"].as_bool().unwrap_or(false)).and_then(|()| self.describe_settings())
+            }
             // Off while the user presses a new shortcut, or the old one would fire.
             "listenForShortcuts" => {
                 let on = args["on"].as_bool().unwrap_or(true);
@@ -619,6 +1055,7 @@ impl<'a> App<'a> {
                 match name.as_str() {
                     "askLive" => args["lines"] = json!(self.lines),
                     "targets" => args["chosen"] = json!(self.target),
+                    "choose" => self.target = args["id"].as_str().and_then(|id| id.parse().ok()).unwrap_or(self.target),
                     _ => {}
                 }
                 // Files, dialogs and the network can be slow, so they get their own thread.
@@ -645,8 +1082,12 @@ impl<'a> App<'a> {
             }
         }
         let before = self.settings.get().hotkeys.clone();
+        let writing = patch.contains_key("exam_notes");
         let cfg = self.settings.change(patch)?;
         *self.library.lock().unwrap() = cfg.output_dir.clone();
+        if writing {
+            let _ = self.exports.send(Task::Retry);
+        }
         if cfg.hotkeys != before {
             self.shortcuts.register(Some(&cfg.hotkeys))?;
         }
@@ -663,10 +1104,13 @@ impl<'a> App<'a> {
             "localModel": ollama::installed(&cfg.exam_notes.local_model),
             "offeredModel": ollama::MODEL,
             "services": keys::describe(),
+            "waiting": self.waiting,
             "canWrite": writer::is_available(&cfg.exam_notes),
             "notionConnected": credentials::read(credentials::NOTION)?.is_some(),
             "logFile": self.data_dir.join(crate::LOG),
             "version": env!("CARGO_PKG_VERSION"),
+            "installed": install::is_installed(),
+            "startsAtSignIn": install::starts_at_sign_in(),
         }))
     }
 }
@@ -713,6 +1157,15 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
             let chosen = if all.iter().any(|c| c.id == chosen) { chosen } else { Target::default() };
             json!({ "all": all, "chosen": chosen })
         }
+        "tabs" => json!(tabs::hidden()),
+        "choose" => {
+            let target: Target = text("id").parse()?;
+            target.open_up()?;
+            if let Some(place) = args["place"].as_u64() {
+                tabs::show(target, place as usize, text("name"))?;
+            }
+            Value::Null
+        }
         "note" if library::is_video(&note()?) => {
             json!({ "text": "", "video": note()?.is_file().then(|| text("path")) })
         }
@@ -721,7 +1174,45 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
             "video": library::video_of(&note()?).map(|v| relative(&cfg.output_dir, &v)),
             "notionLink": Notion::link(data_dir, text("path")),
             "edited": library::is_edited(&cfg.output_dir, &note()?),
+            "documents": library::documents(&cfg.output_dir, &note()?),
+            "voices": library::voices(&cfg.output_dir, &note()?),
+            "original": library::original_of(&note()?).map(|o| documents::kind(&o)),
         }),
+        // The shape of every page, so that the page knows its height before the pictures come.
+        "pages" => json!(documents::shapes(&library::original_of(&note()?).context("The document is gone")?)?),
+        "openOriginal" => {
+            let original = library::original_of(&note()?).context("The document is gone")?;
+            Command::new("explorer").arg(windows_path(&original)).spawn()?;
+            Value::Null
+        }
+        "nameVoices" => {
+            // What is being written now has the old names in memory.
+            if RECORDING.load(Ordering::Relaxed) || import::is_running() {
+                bail!("Wait until the recording is finished");
+            }
+            let names: Vec<(String, String)> = serde_json::from_value(args["names"].clone())?;
+            library::name_voices(&cfg.output_dir, &note()?, &names)?;
+            Value::Null
+        }
+        "install" => {
+            install::install()?;
+            Value::Null
+        }
+        "checkUpdate" => json!(update::check(&cfg.update_address)?),
+        "installUpdate" => {
+            let busy = || RECORDING.load(Ordering::Relaxed) || import::is_running();
+            if busy() {
+                bail!("Finish the recording first, because the app starts again");
+            }
+            let release = update::check(&cfg.update_address)?.context("This is the newest version")?;
+            let fetched = update::fetch(&release, &data_dir.join("update"), &|percent| emit(Event::Updating { percent }))?;
+            if busy() {
+                bail!("A recording has started. Finish it first, then update again");
+            }
+            tracing::info!("Updating to {}", release.version);
+            update::start(&fetched)?;
+            Value::Null
+        }
         "saveNote" => {
             library::save_edited(&note()?, text("base"), text("text"))?;
             Value::Null
@@ -735,6 +1226,16 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
         "moveNote" => {
             let to = library::relocate(&cfg.output_dir, &note()?, text("folder"), text("name"))?;
             json!(relative(&cfg.output_dir, &to))
+        }
+        "keep" => {
+            library::keep(&cfg.output_dir, &note()?, text("name"), &args["value"])?;
+            Value::Null
+        }
+        "cards" => json!(library::all_cards(&cfg.output_dir)),
+        "rateCard" => {
+            let known = args["known"].as_bool().unwrap_or(false);
+            let now = chrono::Local::now().timestamp();
+            json!(library::rate_card(&cfg.output_dir, &note()?, text("front"), known, now)?)
         }
         "deleteNote" => {
             library::recycle(&cfg.output_dir, &note()?)?;
@@ -795,11 +1296,12 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
         }
         "askAll" => library::ask_all(cfg, &Writer::connect(&cfg.exam_notes)?, text("question"))?,
         "askLive" => ask_live(cfg, args)?,
-        "rework" => {
+        "makeDocument" => {
             let writer = Writer::connect(&cfg.exam_notes)?;
-            library::rework(cfg, &writer, &note()?, text("tool"), text("wish"))?
+            let made = library::make_document(cfg, &writer, &note()?, text("name"), text("wish"));
+            tell_written(&note()?, text("name"), made.as_ref().err(), emit);
+            made?
         }
-        "quiz" => library::quiz(cfg, &Writer::connect(&cfg.exam_notes)?, &note()?)?,
         "addNote" => {
             json!(relative(&cfg.output_dir, &library::add(&note()?, text("title"), text("text"))?))
         }
@@ -820,7 +1322,11 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
         }
         "studyNote" => {
             let style: Option<Style> = serde_json::from_value(args["style"].clone()).unwrap_or(None);
-            json!(relative(&cfg.output_dir, &write_with_model(cfg, &note()?, style, emit)?))
+            let written = write_with_model(cfg, &note()?, style, emit);
+            if let Err(e) = &written {
+                tell_written(&note()?, library::NOTES, Some(e), emit);
+            }
+            json!(relative(&cfg.output_dir, &written?))
         }
         "notionConnect" => {
             // An empty token means: keep the one that is already stored.
@@ -845,6 +1351,34 @@ fn answer(name: &str, args: &Value, cfg: &Config, data_dir: &Path, emit: &Emit) 
 static WRITING: Mutex<()> = Mutex::new(());
 /// The user wants to quit.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// From the start of a recording until its last words are written down. Nothing else may slow this
+/// PC down, and its notes are not complete yet.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+/// How many are waiting to have notes written. The background work lets them go first.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+fn tell_written(note: &Path, name: &str, error: Option<&anyhow::Error>, emit: &Emit) {
+    let (path, name) = (note.to_owned(), name.to_owned());
+    emit(match error {
+        None => Event::Written { path, name },
+        Some(e) => Event::NotWritten { path, name, text: format!("{e:#}"), asked: true },
+    });
+}
+
+/// Makes a document from a note in the background.
+fn make_document(cfg: &Config, note: &Path, name: &str, wish: &str, emit: &Emit) -> Result<Value> {
+    let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let tell = |on| emit(Event::Making { path: note.to_owned(), name: name.to_owned(), on });
+    tell(true);
+    let started = Instant::now();
+    let made = Writer::connect(&cfg.exam_notes)
+        .and_then(|writer| library::make_document(cfg, &writer, note, name, wish));
+    if made.is_ok() {
+        tracing::info!("Wrote {name} in {:.0?}: {}", started.elapsed(), note.display());
+    }
+    tell(false);
+    made
+}
 
 fn write_with_model(
     cfg: &Config,
@@ -852,27 +1386,32 @@ fn write_with_model(
     style: Option<Style>,
     emit: &Emit,
 ) -> Result<PathBuf> {
+    ASKED.fetch_add(1, Ordering::Relaxed);
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let tell = |on, percent| emit(Event::Studying { path: note.to_owned(), on, percent });
-    tell(true, 0);
+    ASKED.fetch_sub(1, Ordering::Relaxed);
+    let tell = |on, done, steps| emit(Event::Studying { path: note.to_owned(), on, done, steps });
+    tell(true, 0, 1);
     let started = Instant::now();
-    let progress = |done: usize, parts: usize| tell(true, done * 100 / parts.max(1));
+    let progress = |done: usize, steps: usize| tell(true, done, steps);
     let written = Writer::connect(&cfg.exam_notes)
         .and_then(|writer| library::write_with_model(cfg, &writer, note, style, &progress));
     if let Ok(path) = &written {
         tracing::info!("Wrote AI notes in {:.0?}: {}", started.elapsed(), path.display());
         emit(Event::Saved { path: path.clone(), finished: false });
+        tell_written(path, library::NOTES, None, emit);
     }
-    tell(false, 100);
+    tell(false, 1, 1);
     written
 }
 
-/// Lets the user pick recordings and turns them into notes, which then go the usual way. Returns
+/// Lets the user pick recordings and documents and turns them into notes, which then go the usual way. Returns
 /// how many were picked.
 fn import_files(cfg: &Config, emit: &Emit) -> Result<Value> {
     let files = rfd::FileDialog::new()
+        .add_filter("Recordings and documents", &[crate::audio::file::EXTENSIONS, documents::EXTENSIONS].concat())
+        .add_filter("Documents", documents::EXTENSIONS)
         .add_filter("Audio and video", crate::audio::file::EXTENSIONS)
-        .set_title("Choose recordings to turn into notes")
+        .set_title("Choose files to turn into notes")
         .pick_files()
         .unwrap_or_default();
     import::run(cfg, &files, emit)?;
@@ -985,7 +1524,8 @@ fn read_end(path: &Path, max: u64) -> Result<String> {
 
 struct Shortcuts {
     manager: GlobalHotKeyManager,
-    active: Vec<(HotKey, &'static str)>,
+    /// What is registered, what it does, and its keys to show.
+    active: Vec<(HotKey, &'static str, String)>,
     /// Shortcuts that another program holds.
     taken: Vec<String>,
     /// For those that are taken, what works in their place.
@@ -1006,14 +1546,14 @@ impl Shortcuts {
 
     /// Replaces the registered shortcuts. `None` turns them all off.
     fn register(&mut self, keys: Option<&Hotkeys>) -> Result<()> {
-        for (key, _) in self.active.drain(..) {
+        for (key, ..) in self.active.drain(..) {
             self.manager.unregister(key)?;
         }
         let Some(keys) = keys else { return Ok(()) };
         self.taken.clear();
         self.replaced.clear();
         for (text, action) in
-            [(&keys.start, "start"), (&keys.pause, "pause"), (&keys.export, "export"), (&keys.mark, "mark")]
+            [(&keys.start, "start"), (&keys.pause, "pause"), (&keys.export, "export"), (&keys.mark, "mark"), (&keys.open, "open")]
         {
             let register =
                 |text: &str| -> Result<HotKey> {
@@ -1022,7 +1562,7 @@ impl Shortcuts {
                     Ok(key)
                 };
             if let Ok(key) = register(text) {
-                self.active.push((key, action));
+                self.active.push((key, action, text.clone()));
                 continue;
             }
             // Two programs cannot share a shortcut, and most people would not know what to do.
@@ -1031,7 +1571,7 @@ impl Shortcuts {
             match others.into_iter().find_map(|other| Some((register(&other).ok()?, other))) {
                 Some((key, other)) => {
                     tracing::info!("Another program uses {text}, so {other} does the same");
-                    self.active.push((key, action));
+                    self.active.push((key, action, other.clone()));
                     self.replaced.insert(text.clone(), other);
                 }
                 None => {
@@ -1044,7 +1584,12 @@ impl Shortcuts {
     }
 
     fn action(&self, id: u32) -> Option<&'static str> {
-        self.active.iter().find(|(key, _)| key.id() == id).map(|(_, action)| *action)
+        self.active.iter().find(|(key, ..)| key.id() == id).map(|(_, action, _)| *action)
+    }
+
+    /// The keys that do something right now.
+    fn keys(&self, wanted: &str) -> Option<&str> {
+        self.active.iter().find(|(_, action, _)| *action == wanted).map(|(.., keys)| keys.as_str())
     }
 }
 

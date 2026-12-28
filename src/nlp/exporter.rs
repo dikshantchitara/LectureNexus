@@ -5,8 +5,10 @@ use crate::media::Video;
 use crate::session::Segment;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
+use regex::Regex;
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub struct Header<'a> {
     pub video: Option<&'a Video>,
@@ -19,25 +21,26 @@ pub struct Header<'a> {
     pub skipped: f64,
     /// Moments that the user marked, in seconds.
     pub marks: &'a [f64],
+    /// For a document, how many pages it has. For a recording 0.
+    pub pages: usize,
 }
 
 /// The title and the facts about the recording.
 pub fn head(header: &Header) -> String {
     let mut md = String::new();
     let secs = header.duration.round() as u64;
-    let _ = write!(
-        md,
-        "# {}\n- **Duration:** {}m {:02}s",
-        header.title(),
-        secs / 60,
-        secs % 60
-    );
+    let _ = write!(md, "# {}\n- ", header.title());
+    let _ = match header.pages {
+        0 => write!(md, "**Duration:** {}m {:02}s", secs / 60, secs % 60),
+        1 => write!(md, "**Length:** 1 page"),
+        n => write!(md, "**Length:** {n} pages"),
+    };
     if !header.model.is_empty() {
         let _ = write!(md, " | **Model:** {}", header.model);
     }
     md.push('\n');
     if let Some(video) = header.video {
-        let _ = writeln!(md, "- **Recorded:** {}", header.started.format("%Y-%m-%d %H:%M"));
+        let _ = writeln!(md, "- **{}:** {}", if header.pages > 0 { "Added" } else { "Recorded" }, header.started.format("%Y-%m-%d %H:%M"));
         if !video.author.is_empty() {
             let _ = writeln!(md, "- **From:** {}", one_line(&video.author));
         }
@@ -140,6 +143,16 @@ impl Header<'_> {
     }
 }
 
+/// Puts page numbers in the place of the times in a finished note. Page 3 is minute 3.
+pub fn number_pages(markdown: &str) -> String {
+    static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(### |- (?:\[ \] )?`)\[(?:(\d+):)?(\d\d):\d\d\]").unwrap());
+    let page = |time: &regex::Captures| {
+        let number = |n: usize| time.get(n).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(0);
+        format!("{}[p. {}]", &time[1], number(2) * 60 + number(3))
+    };
+    TIME.replace_all(markdown, page).replace("<summary>Full Timestamped Transcript</summary>", "<summary>Text of the document</summary>")
+}
+
 /// For text from outside: it must not break the line or start an HTML tag.
 pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', "&lt;")
@@ -234,6 +247,7 @@ Thank you.";
             model: "ggml-base.en-q5_1",
             skipped: 0.0,
             marks: &[],
+            pages: 0,
         };
         let md = render(&header, &notes);
         println!("{md}");
@@ -279,6 +293,7 @@ Thank you.";
             model: "m",
             skipped: 0.0,
             marks: &[],
+            pages: 0,
         };
         let md = render(&header, &NoteEngine::new(&Config::parse("").unwrap()).unwrap().build(&segments));
         assert!(md.starts_with("# Meeting — 2026-01-02 03:04\n"), "{md}");
