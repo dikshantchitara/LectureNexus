@@ -539,6 +539,8 @@ main:has(> #notes:not([hidden])) { scrollbar-gutter: auto; }
 .who[data-voice="3"] { color: var(--color-yellow); }
 .people label > span { font-weight: 400; line-height: 1.45; }
 #update { display: grid; justify-items: start; gap: var(--space-3); }
+/* Still there while it is empty, so that screen readers notice what comes. */
+.rows > #update:empty { padding: 0; border: 0; min-height: 0; }
 #update h3 { margin: 0; }
 #update .prose { gap: var(--space-2); }
 /* The pages of a document lie one below the other. */

@@ -16,6 +16,7 @@ use windows::core::{HSTRING, Interface};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+const AUTHOR: &str = env!("CARGO_PKG_AUTHORS");
 const APP: &str = "LectureNexus";
 const EXE: &str = "LectureNexus.exe";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,7 +65,7 @@ impl Places {
         let texts = [
             ("DisplayName", APP.to_owned()),
             ("DisplayVersion", VERSION.to_owned()),
-            ("Publisher", APP.to_owned()),
+            ("Publisher", AUTHOR.to_owned()),
             ("DisplayIcon", quoted.clone()),
             ("InstallLocation", self.folder.display().to_string()),
             ("UninstallString", format!("{quoted} uninstall")),
@@ -132,7 +133,8 @@ pub fn tidy_up() {
     if let Ok(places) = Places::of_this_user()
         && is_same(&own, &places.exe())
         && read_text(&places.entry, "DisplayVersion").is_some_and(|v| v != VERSION)
-        && let Err(e) = write_text(&places.entry, "DisplayVersion", VERSION)
+        && let Err(e) = write_text(&places.entry, "Publisher", AUTHOR)
+            .and_then(|()| write_text(&places.entry, "DisplayVersion", VERSION))
     {
         tracing::warn!("Windows shows an old version number: {e:#}");
     }
@@ -316,6 +318,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(places.exe().with_extension("old.exe")).unwrap(), "one");
         assert!(is_same(&read_shortcut(&places.shortcuts[0]).unwrap(), &places.exe()));
         assert_eq!(read_text(&places.entry, "DisplayVersion").as_deref(), Some(VERSION));
+        assert_eq!(read_text(&places.entry, "Publisher").as_deref(), Some("Dikshant Chitara (DC27)"));
         assert!(read_text(&places.entry, "UninstallString").unwrap().ends_with("LectureNexus.exe\" uninstall"));
         // A shortcut that the user made for another copy stays.
         write_shortcut(&places.shortcuts[2], &from).unwrap();

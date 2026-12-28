@@ -1,5 +1,10 @@
 # Changes
 
+## 0.6.3, 2026-12-28
+
+- The exe, the list of installed apps and the settings name the author, Dikshant Chitara (DC27), with a copyright notice.
+- No empty strip in the settings above "Look once a day".
+
 ## 0.6.2, 2026-12-28
 
 - A short recording is no longer called a failure. The app says that it is too short for AI notes.

@@ -261,6 +261,8 @@ Windows 11 includes. For GPU builds, install the Vulkan or CUDA SDK and add `--f
 | `src/connect/ollama.rs` | The model on this PC |
 | `src/connect/` | Also folder copy, Notion, Credential Manager |
 
+Made by Dikshant Chitara (DC27). Copyright © 2026.
+
 LectureNexus is free and open source under the [MIT licence](LICENSE). [TERMS.md](TERMS.md) has notes for users. [THIRD-PARTY.md](THIRD-PARTY.md) lists the parts made by others.
 
 The Anek Latin font in `src/ui` is under the SIL Open Font License (`src/ui/OFL.txt`).

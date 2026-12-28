@@ -1,5 +1,7 @@
 # Terms of use
 
+Copyright © 2026 Dikshant Chitara (DC27).
+
 LectureNexus is free, and its code is under the [MIT licence](LICENSE). There is nothing to buy, no account and no advertising.
 
 - **Recording.** You are responsible for having the consent that the law requires, and the right to record
