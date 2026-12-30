@@ -8,6 +8,8 @@ mod documents;
 mod engine;
 mod events;
 mod film;
+#[cfg(feature = "vulkan")]
+mod graphics;
 mod import;
 mod install;
 mod library;

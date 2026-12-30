@@ -1,6 +1,6 @@
 [package]
 name = "lecturenexus"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
 description = "Turns lectures, meetings and recordings into notes, on this PC"
 license = "MIT"
@@ -9,7 +9,7 @@ repository = "https://github.com/dikshantchitara/LectureNexus"
 
 [features]
 # CPU is the default. GPU builds need the matching SDK installed.
-vulkan = ["whisper-rs/vulkan"]
+vulkan = ["whisper-rs/vulkan", "whisper-rs/raw-api"]
 cuda = ["whisper-rs/cuda"]
 # Puts the speech and voice models inside the exe. They must be in the models folder when building.
 bundled = []

@@ -51,6 +51,20 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", out.display());
 
+    if std::env::var_os("CARGO_FEATURE_VULKAN").is_some() {
+        println!("cargo:rerun-if-changed=src/guard.cpp");
+        let guard = out.join("guard.o");
+        let made = Command::new("g++").args(["-O2", "-c", "src/guard.cpp", "-o"]).arg(&guard).status();
+        assert!(made.is_ok_and(|s| s.success()), "g++ failed");
+        let made = Command::new("ar").arg("crs").arg(out.join("libguard.a")).arg(&guard).status();
+        assert!(made.is_ok_and(|s| s.success()), "ar failed");
+        // As a library, it comes before the ones that it needs.
+        println!("cargo:rustc-link-lib=static:+whole-archive=guard");
+        for name in ["whisper_init_from_file_with_params_no_state", "whisper_init_state", "whisper_full_with_state"] {
+            println!("cargo:rustc-link-arg=-Wl,--wrap={name}");
+        }
+    }
+
     let (list, resources) = (out.join("app.rc"), out.join("app.o"));
     let icons = std::fs::read_to_string("src/icons/icons.rc").unwrap();
     std::fs::write(&list, icons + "\n" + &facts()).unwrap();

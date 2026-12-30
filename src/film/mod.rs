@@ -21,10 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use targets::Target;
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, SYSTEM_POWER_STATUS,
+    SetThreadExecutionState,
 };
 use windows::core::HSTRING;
 
@@ -85,6 +87,8 @@ pub enum End {
 /// A video that is being recorded.
 pub struct Film {
     path: PathBuf,
+    /// Kept open, because the size is asked for all the time.
+    file: std::fs::File,
     sound: Sender<Vec<f32>>,
     end: Arc<Mutex<Option<End>>>,
     thread: JoinHandle<()>,
@@ -129,7 +133,8 @@ impl Film {
         })?;
         is_ready.recv().unwrap_or_else(|_| Err(anyhow!("The video recorder crashed")))?;
         tracing::info!("Recording a video of {target}");
-        Ok(Self { path: path.to_owned(), sound, end, thread })
+        let file = std::fs::File::open(path).context("The video cannot be written")?;
+        Ok(Self { path: path.to_owned(), file, sound, end, thread })
     }
 
     /// Adds sound, two channels in turn. It follows directly on what was added before.
@@ -144,8 +149,7 @@ impl Film {
     }
 
     pub fn size(&self) -> u64 {
-        // Windows only updates the folder's copy of the size when a file is closed.
-        std::fs::File::open(&self.path).and_then(|f| f.metadata()).map_or(0, |m| m.len())
+        self.file.metadata().map_or(0, |m| m.len())
     }
 
     /// Ends the video and returns its file, unless there is nothing in it.
@@ -157,10 +161,38 @@ impl Film {
     }
 }
 
+/// The strongest graphics card, if it can record. The one that shows the desktop is busy with the
+/// lecture, and in a laptop it shares its power with the processor. On battery the other one stays
+/// asleep, because it would empty it soon.
+fn spare_card() -> Option<IDXGIAdapter1> {
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: plain Win32 call on a local.
+    let known = unsafe { GetSystemPowerStatus(&mut power) }.is_ok();
+    if known && power.ACLineStatus == 0 {
+        return None;
+    }
+    let card = Gpu::strongest().and_then(|card| Ok(encoder::can_encode(&card)?.then_some(card)));
+    card.unwrap_or_else(|e| {
+        tracing::warn!("Cannot look for a second graphics card: {e:#}");
+        None
+    })
+}
+
 fn open(target: Target, quality: Quality, file: &Path) -> Result<(Screen, Encoder)> {
     wasapi::initialize_mta().ok()?;
-    let gpu = Gpu::new().context("The graphics of this PC cannot record videos")?;
     target.open_up()?;
+    if let Some(card) = spare_card() {
+        let opened = Gpu::new(Some(&card)).and_then(|gpu| {
+            let screen = Screen::open(&gpu, target)?;
+            let encoder = Encoder::create(&gpu, file, screen.size, quality, true)?;
+            Ok((screen, encoder))
+        });
+        match opened {
+            Ok(both) => return Ok(both),
+            Err(e) => tracing::warn!("The second graphics card cannot record, the first one does it: {e:#}"),
+        }
+    }
+    let gpu = Gpu::new(None).context("The graphics of this PC cannot record videos")?;
     let screen = Screen::open(&gpu, target)?;
     // Some PCs have an encoder that does not get along with the graphics that show the screen.
     let encoder = Encoder::create(&gpu, file, screen.size, quality, true).or_else(|e| {

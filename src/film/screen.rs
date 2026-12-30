@@ -10,9 +10,11 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -23,20 +25,34 @@ use windows::core::{Interface, factory};
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
-/// The graphics card that shows the desktop.
+/// The lowest that Windows knows. What is on the screen always goes first.
+const BEHIND_ALL: i32 = -7;
+
+/// The graphics card that makes the video.
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
 }
 
 impl Gpu {
-    pub fn new() -> Result<Self> {
+    /// The strongest card of the PC. In a laptop with two, it is not the one that shows the desktop.
+    pub fn strongest() -> Result<IDXGIAdapter1> {
+        // SAFETY: plain COM calls.
+        unsafe {
+            let all: IDXGIFactory6 = CreateDXGIFactory1()?;
+            Ok(all.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?)
+        }
+    }
+
+    /// Without a card, this is the one that shows the desktop.
+    pub fn new(card: Option<&IDXGIAdapter1>) -> Result<Self> {
         let (mut device, mut context) = (None, None);
+        let kind = if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
         // SAFETY: plain D3D calls that fill two locals.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                card.map(std::ops::Deref::deref),
+                kind,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
@@ -46,6 +62,9 @@ impl Gpu {
                 Some(&mut context),
             )?;
             let device: ID3D11Device = device.context("No graphics device")?;
+            if let Err(e) = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(BEHIND_ALL) {
+                tracing::debug!("The video has the same priority as the screen: {e}");
+            }
             // The encoder uses the device from threads of its own.
             let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             Ok(Self { device, context: context.context("No graphics device")? })

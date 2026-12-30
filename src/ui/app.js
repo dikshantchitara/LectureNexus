@@ -385,6 +385,8 @@ const voice = {
   marks: [],
   running: false,
   SHOWN: 260,
+  /** When it was last painted, for steady motion at any rate. */
+  painted: 0,
 
   add(values, total) {
     const continues = total - this.total === values.length && values.length < 60;
@@ -417,13 +419,18 @@ const voice = {
   draw() {
     if (this.running || $("#record").hidden || document.hidden) return;
     this.running = true;
-    requestAnimationFrame(() => {
+    // Screens refresh up to 240 times a second. Painting each time takes the graphics card from the
+    // lecture, and nobody sees the difference. Beside another window, a few times are enough.
+    const pause = 1000 / (isAway() ? 15 : 60) - (performance.now() - this.painted);
+    setTimeout(() => requestAnimationFrame((now) => {
       this.running = false;
-      this.paint();
+      this.paint(Math.min(250, now - this.painted));
+      this.painted = now;
       if (this.shown !== this.total) this.draw();
-    });
+    }), Math.max(0, pause - 4));
   },
-  paint() {
+  /** `passed` is how many milliseconds ago it was last painted. */
+  paint(passed) {
     const { canvas, levels, total } = this;
     const [w, h] = [canvas.clientWidth, canvas.clientHeight];
     // A minimised window has no size. Drawing then would only spoil the picture.
@@ -433,7 +440,7 @@ const voice = {
       canvas.width = Math.round(w * scale);
       canvas.height = Math.round(h * scale);
     }
-    this.shown += (total - this.shown) * 0.18;
+    this.shown += (total - this.shown) * (1 - Math.exp(-passed / 100));
     if (total - this.shown < 0.05) this.shown = total;
 
     const c = canvas.getContext("2d");
@@ -452,8 +459,10 @@ const voice = {
     c.beginPath();
     c.moveTo(0, h / 2);
     c.lineTo(levels.length ? Math.max(0, x(first)) : w - 12, h / 2);
+    // The peaks of a curve through all points. They are so close together that straight lines between
+    // them look the same, and take a quarter of the work.
     for (let at = first; at < total - 1; at++) {
-      c.quadraticCurveTo(x(at), y(at), (x(at) + x(at + 1)) / 2, (y(at) + y(at + 1)) / 2);
+      c.lineTo(x(at), 0.75 * y(at) + 0.125 * (y(Math.max(first, at - 1)) + y(at + 1)));
     }
     c.stroke();
     for (const m of this.marks) {
@@ -469,6 +478,13 @@ const voice = {
 const chalk = Object.fromEntries(Object.entries({ chalk: "chalk", alert: "yellow", definition: "blue", formula: "pink" })
   .map(([use, name]) => [use, getComputedStyle(document.documentElement).getPropertyValue(`--color-${name}`).trim()]));
 new ResizeObserver(() => voice.draw()).observe(voice.canvas);
+
+/** While another window is in use, usually the lecture, nothing here moves without need. */
+const isAway = () => !document.hasFocus();
+const noticeFocus = () => document.body.classList.toggle("away", isAway());
+addEventListener("focus", noticeFocus);
+addEventListener("blur", noticeFocus);
+noticeFocus();
 
 /** Minimised, or on another screen of the app: nothing can be measured or watched. */
 const outOfSight = () => document.hidden || !innerWidth || $("#record").hidden;
@@ -536,7 +552,10 @@ function showShot() {
 }
 $("#shot-picture").onload = () => $("#shot").classList.remove("empty");
 $("#shot-picture").onerror = () => $("#shot").classList.add("empty");
-setInterval(() => makeNow() !== "notes" && !$("#shot").classList.contains("empty") && live.phase !== "paused" && !$("#targets").open && showShot(), 2500);
+setInterval(() => makeNow() !== "notes" && !$("#shot").classList.contains("empty") && live.phase !== "paused" && !$("#targets").open && !isAway() && showShot(), 2500);
+// Windows has to draw the whole window once more for each picture, and a video in it stutters. So
+// there are only new ones while somebody looks here.
+addEventListener("focus", () => makeNow() !== "notes" && live.phase !== "paused" && showShot());
 
 async function loadTargets() {
   const { all, chosen } = await ask("targets");
@@ -685,7 +704,7 @@ function showTime(node, time) {
     const digit = node.children[i];
     if (digit.textContent === c) return;
     digit.textContent = c;
-    move(digit, [{ transform: "translateY(-35%)", opacity: 0 }, { transform: "none", opacity: 1 }], 200, { fill: "none" });
+    if (!isAway()) move(digit, [{ transform: "translateY(-35%)", opacity: 0 }, { transform: "none", opacity: 1 }], 200, { fill: "none" });
   });
 }
 

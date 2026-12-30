@@ -41,6 +41,8 @@ const WAIT_BOTH_MS: u32 = 50;
 /// How often a missing device is tried again.
 const RETRY: Duration = Duration::from_secs(1);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
+/// How often the window hears how loud it is. The line on it moves smoothly in between.
+const TELL_LEVELS: Duration = Duration::from_millis(100);
 
 /// How often the player is checked while recording.
 const LOOK: Duration = Duration::from_millis(500);
@@ -87,6 +89,7 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
     let mut declined: Option<Video> = None;
     let mut quiet_since: Option<Instant> = None;
     let mut told_size = Instant::now();
+    let mut told_levels = Instant::now();
     let mut recording = false;
 
     loop {
@@ -190,6 +193,9 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
                 if media.one_document {
                     // Only its name is of use.
                     media.follow_video = false;
+                    if !settings.get().auto_record {
+                        media.watcher.look_every(Duration::ZERO);
+                    }
                     tx.send(Msg::Title(video))?;
                 } else {
                     // Everything heard until now belongs to the previous video.
@@ -224,9 +230,12 @@ pub fn run(cmds: Receiver<Cmd>, tx: Sender<Msg>, settings: &Settings, emit: &Emi
                 }
             }
             mixer.send_film_sound();
-            let values = mixer.front.take_meter();
-            if !values.is_empty() {
-                emit(Event::Levels { values });
+            if told_levels.elapsed() > TELL_LEVELS {
+                told_levels = Instant::now();
+                let values = mixer.front.take_meter();
+                if !values.is_empty() {
+                    emit(Event::Levels { values });
+                }
             }
         }
         if let Some((film, _)) = &mixer.film {

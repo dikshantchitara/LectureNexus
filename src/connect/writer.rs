@@ -43,6 +43,11 @@ pub fn is_available(cfg: &ExamNotes) -> bool {
     connected(cfg).next().is_some() || ollama::installed(&cfg.local_model).is_some()
 }
 
+/// Whether the model on this PC is all there is. It needs the whole PC while it works.
+pub fn is_only_local(cfg: &ExamNotes) -> bool {
+    connected(cfg).next().is_none()
+}
+
 impl Writer {
     pub fn connect(cfg: &ExamNotes) -> Result<Self> {
         ensure!(is_available(cfg), "Set up a language model on the AI page first");

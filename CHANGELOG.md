@@ -1,5 +1,18 @@
 # Changes
 
+## 0.7.0, 2026-12-30
+
+Lectures play smoothly while they are recorded and written down.
+
+- Speech recognition runs on the graphics card, if the PC has one beside the processor's own. If the card or its driver fails, the processor takes over without losing words.
+- With "Auto", most speech is transcribed once instead of twice. The second model only listens when the first is not sure.
+- Videos are encoded by the strongest graphics card, not by the one that shows the lecture. On battery they stay with that one.
+- What is on the screen goes before the recorder, when both need the same card.
+- The voice line and the waiting animations need far less of the graphics, and even less while another window is used.
+- The preview of the recorded window is only drawn while somebody looks at LectureNexus. Each one made a video in that window stutter.
+- The model on this PC does not write notes while the next lecture is being recorded.
+- Less work each second: the size of the video, the loudness and the player are asked for less often.
+
 ## 0.6.3, 2026-12-28
 
 - The exe, the list of installed apps and the settings name the author, Dikshant Chitara (DC27), with a copyright notice.

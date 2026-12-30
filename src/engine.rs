@@ -12,7 +12,8 @@ use crate::session::{self, Segment, Session};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use crossbeam_channel::Receiver;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -35,25 +36,81 @@ pub enum Msg {
     Quit,
 }
 
+/// Set when the graphics card failed. The processor does the rest until the app is started again.
+static CARD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The graphics card for speech recognition, by its place in Whisper's list.
+fn speech_card() -> Option<i32> {
+    if CARD_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    #[cfg(feature = "vulkan")]
+    return crate::graphics::own_card();
+    #[cfg(not(feature = "vulkan"))]
+    cfg!(feature = "cuda").then_some(0)
+}
+
+/// Without them, Whisper prints everything it hears.
+fn quiet_params<'a, 'b>() -> FullParams<'a, 'b> {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params
+}
+
 struct Model {
     path: PathBuf,
     whisper: WhisperState,
+    on_card: bool,
 }
 
 impl Model {
     fn load(path: PathBuf) -> Result<Self> {
+        if let Some(card) = speech_card() {
+            match Self::load_on(&path, Some(card)) {
+                Ok(model) => return Ok(model),
+                Err(e) => {
+                    tracing::warn!("The graphics card cannot do speech recognition, the processor does it: {e:#}");
+                    CARD_FAILED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Self::load_on(&path, None)
+    }
+
+    fn load_on(path: &Path, card: Option<i32>) -> Result<Self> {
         let loading = Instant::now();
-        let ctx = WhisperContext::new_with_params(&path, WhisperContextParameters::default())
+        let mut params = WhisperContextParameters::default();
+        params.use_gpu(card.is_some()).gpu_device(card.unwrap_or(0));
+        let ctx = WhisperContext::new_with_params(path, params)
             .with_context(|| format!("Cannot load the speech model {}", path.display()))?;
-        let whisper = ctx.create_state().context("Cannot start Whisper")?;
-        tracing::info!("Loaded {} in {:.1?}", path.display(), loading.elapsed());
-        Ok(Self { path, whisper })
+        let mut whisper = ctx.create_state().context("Cannot start Whisper")?;
+        if card.is_some() {
+            // The driver prepares the card at the first use, which takes many seconds after an update.
+            // It must not happen in the lecture. It also shows whether the card works at all.
+            whisper.full(quiet_params(), &[0.0; RATE * 11 / 10]).context("The first try failed")?;
+        }
+        let place = if card.is_some() { "graphics card" } else { "processor" };
+        tracing::info!("Loaded {} for the {place} in {:.1?}", path.display(), loading.elapsed());
+        Ok(Self { path: path.to_owned(), whisper, on_card: card.is_some() })
     }
 
     fn name(&self) -> String {
         self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
 }
+
+/// How sure the English model must be of its words, as the mean logarithm of their chances. On clear
+/// English it is above -0.15, and on Hindi, which it takes for English, below -0.25.
+const SURE: f32 = -0.2;
+
+/// Speech has pauses, but the silent ones are cut out. This many seconds without words are suspicious.
+const UNHEARD: f64 = 5.0;
+
+/// From this number on, the parts of a text are no words any more, in all Whisper models.
+const END: i32 = 50_256;
 
 /// The languages a setting needs models for.
 fn languages(cfg: &Config) -> Vec<&str> {
@@ -87,6 +144,8 @@ pub struct Engine<'a> {
     /// For live audio: take the quick way when speech is waiting, instead of falling behind.
     pub keep_up: bool,
     behind: bool,
+    /// What was spoken last, when the languages are told apart: English, or a mix with Hindi.
+    in_english: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -111,6 +170,7 @@ impl<'a> Engine<'a> {
             last_path: None,
             keep_up: false,
             behind: false,
+            in_english: false,
         };
         // Loaded ahead of time, so the first words appear quickly.
         let cfg = settings.get();
@@ -333,39 +393,55 @@ impl<'a> Engine<'a> {
         video_time: Option<VideoTime>,
     ) -> Result<Vec<Segment>> {
         if cfg.language != AUTO {
-            return self.transcribe_as(cfg, &cfg.language, chunk, video_time);
+            return Ok(self.transcribe_as(cfg, &cfg.language, chunk, video_time)?.0);
         }
         // Teachers switch in the middle of a sentence, so each chunk is judged by its words.
         // The Hinglish model writes both, but the English one makes fewer mistakes in English.
-        let heard = self.transcribe_as(cfg, "hinglish", chunk, video_time)?;
-        if self.behind || heard.is_empty() || is_hinglish(heard.iter().map(|s| s.text.as_str())) {
+        // Most lectures stay with one language, so the one heard last is tried first, and the other
+        // model only works when that one is not enough.
+        let mut english = None;
+        if self.in_english {
+            let (heard, sure) = self.transcribe_as(cfg, "en", chunk, video_time)?;
+            // Where the speech turns into Hindi, this model can stop in the middle, sure of the rest.
+            let end = video_time.map_or(chunk.end(), |v| v.start + (chunk.end() - chunk.start) * v.rate);
+            if sure > SURE && heard.last().is_some_and(|s| s.end + UNHEARD > end) {
+                return Ok(heard);
+            }
+            english = Some(heard);
+        }
+        let (heard, _) = self.transcribe_as(cfg, "hinglish", chunk, video_time)?;
+        if heard.is_empty() {
             return Ok(heard);
         }
-        let english = self.transcribe_as(cfg, "en", chunk, video_time)?;
+        self.in_english = !is_hinglish(heard.iter().map(|s| s.text.as_str()));
+        if self.behind || !self.in_english {
+            return Ok(heard);
+        }
+        let english = match english {
+            Some(english) => english,
+            None => self.transcribe_as(cfg, "en", chunk, video_time)?.0,
+        };
         Ok(if english.is_empty() { heard } else { english })
     }
 
+    /// Also returns how sure the model is of its words, see [`SURE`].
     fn transcribe_as(
         &mut self,
         cfg: &Config,
         language: &str,
         chunk: &AudioChunk,
         video_time: Option<VideoTime>,
-    ) -> Result<Vec<Segment>> {
-        let model = self.model(cfg, language)?;
+    ) -> Result<(Vec<Segment>, f32)> {
+        let mut model = self.model(cfg, language)?;
         // The Hinglish model was trained to answer the English prompt in Roman script.
         let prompt = if language == "hinglish" { "en" } else { language };
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let mut params = quiet_params();
         params.set_n_threads(cfg.whisper_threads() as i32);
         params.set_language(Some(prompt));
         // Chunks are independent, so one bad decode cannot spread into the next.
         params.set_no_context(true);
         params.set_suppress_nst(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
 
         // Whisper ignores input shorter than a second.
         let mut padded;
@@ -377,7 +453,16 @@ impl<'a> Engine<'a> {
             &chunk.samples
         };
         let started = Instant::now();
-        model.whisper.full(params, samples)?;
+        let mut done = model.whisper.full(params.clone(), samples);
+        if let (Err(e), true) = (&done, model.on_card) {
+            tracing::warn!("The graphics card stopped working, the processor goes on: {e}");
+            CARD_FAILED.store(true, Ordering::Relaxed);
+            // What a broken driver holds cannot be given back without asking it again.
+            self.models.drain(..).for_each(std::mem::forget);
+            model = self.model(cfg, language)?;
+            done = model.whisper.full(params, samples);
+        }
+        done?;
         let seconds = chunk.end() - chunk.start;
         tracing::info!(
             "Transcribed {seconds:.1}s of audio at {:.0}s in {:.1?} ({language})",
@@ -388,7 +473,11 @@ impl<'a> Engine<'a> {
         let (start, rate) = video_time.map_or((chunk.start, 1.0), |v| (v.start, v.rate));
         // Whisper counts in hundredths of a second and can run past the end of the audio.
         let time = |t: i64| start + (t as f64 / 100.0).clamp(0.0, seconds) * rate;
-        model
+        // Without the marks for times and the end, which say nothing about the words.
+        let words = model.whisper.as_iter().flat_map(|s| (0..s.n_tokens()).filter_map(move |n| s.get_token(n).map(|t| (t.token_id(), t.token_probability()))));
+        let chances: Vec<f32> = words.filter(|(id, _)| *id < END).map(|(_, p)| p.max(1e-6).ln()).collect();
+        let sure = chances.iter().sum::<f32>() / chances.len().max(1) as f32;
+        let segments: Result<Vec<Segment>> = model
             .whisper
             .as_iter()
             .map(|s| {
@@ -399,7 +488,8 @@ impl<'a> Engine<'a> {
                 })
             })
             .filter(|s| s.as_ref().map_or(true, |s| !s.text.is_empty()))
-            .collect()
+            .collect();
+        Ok((segments?, sure))
     }
 
     /// Returns false when there is nothing to save. Failures are reported.

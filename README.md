@@ -1,7 +1,7 @@
 # LectureNexus
 
-A Windows app that records lectures, meetings and videos. It writes them down with Whisper on your own
-processor, turns them into notes, and keeps a video of the screen if you want one. It understands English, Hinglish, and speech that switches
+A Windows app that records lectures, meetings and videos. It writes them down with Whisper on your own PC, on its graphics card if
+it can, turns them into notes, and keeps a video of the screen if you want one. It understands English, Hinglish, and speech that switches
 between the two. A language model can write the notes, online with your own keys or on this PC. Without
 one, the app picks the important lines itself.
 
@@ -234,8 +234,14 @@ cargo build --release --features bundled   # one exe with all models inside
 ```
 
 The exe needs Windows 10 or 11, a CPU with AVX2 (2013 or later) and the Edge WebView2 Runtime, which
-Windows 11 includes. For GPU builds, install the Vulkan or CUDA SDK and add `--features vulkan` or
-`--features cuda`.
+Windows 11 includes.
+
+The released exe also has `--features vulkan`, for speech recognition on a graphics card. It still
+starts on PCs without Vulkan (`src/graphics.rs`), and goes on with the processor when a driver fails
+(`src/guard.cpp`). Building it needs `VULKAN_SDK` to name a folder with `Include/vulkan`,
+`Lib/libvulkan-1.dll.a` and `Bin/glslc.exe`, and that `Bin` on PATH. The MSYS2 packages
+`vulkan-headers`, `vulkan-loader` and `shaderc` have them. Use shaderc 2025.4: from 2026 on it rejects
+some shaders of whisper.cpp, and the exe does not link. `--features cuda` needs the CUDA SDK.
 
 ## Code map
 
@@ -250,6 +256,7 @@ Windows 11 includes. For GPU builds, install the Vulkan or CUDA SDK and add `--f
 | `src/film/` | Videos: the picture of a screen or window, the encoder, one clock for picture and sound, cutting |
 | `src/media.rs` | Which video is playing, and where in it |
 | `src/engine.rs` | Consumer thread: Whisper, language switching, autosave |
+| `src/graphics.rs`, `src/guard.cpp` | Speech recognition on a graphics card, without needing one |
 | `src/session.rs` | One document per video, its live backup, overlap removal |
 | `src/nlp/` | Cleaning, cue detection, topics, TextRank, key terms, Markdown |
 | `src/notices.rs` | The list behind the bell, and the notifications of Windows |

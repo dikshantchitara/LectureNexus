@@ -9,6 +9,7 @@ LectureNexus contains these. Their licence texts follow below.
 | CAM++ voice model of 3D-Speaker, as ONNX from sherpa-onnx | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | Anek Latin font | OFL-1.1, see `src/ui/OFL.txt` | https://github.com/EkType/Anek |
 | WebView2Loader.dll | Microsoft WebView2 SDK | https://www.nuget.org/packages/Microsoft.Web.WebView2 |
+| Vulkan-Headers with Vulkan-Hpp, compiled into whisper.cpp | Apache-2.0 OR MIT | https://github.com/KhronosGroup/Vulkan-Headers |
 | adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | aho-corasick 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | anstream 1.0.1 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git |

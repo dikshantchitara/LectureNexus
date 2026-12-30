@@ -136,17 +136,20 @@ kbd { padding: 2px var(--space-2); font: 500 var(--text-s)/1.3 var(--font-body);
 .star[aria-pressed="true"] path { fill: currentColor; }
 #bell b { position: absolute; top: 3px; right: 1px; min-width: 1.25rem; padding: 0 var(--space-1); font-size: 0.8125rem; line-height: 1.25rem; font-weight: 700; text-align: center; color: var(--color-board-down); background: var(--color-yellow); border-radius: 0.625rem; font-variant-numeric: tabular-nums; }
 #bell svg { transform-origin: 50% 12%; }
-/* A turning ring means that something is being worked on. */
-#bell.at-work::after, .note.at-work::after, button[aria-busy]::before { content: ""; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: turn 800ms linear infinite; }
+/* A turning ring means that something is being worked on. Endless motion goes in steps: a smooth one
+   makes the graphics card draw at the full rate of the screen for as long as it lasts. */
+#bell.at-work::after, .note.at-work::after, button[aria-busy]::before { content: ""; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: turn 800ms steps(20) infinite; }
 #bell.at-work::after { position: absolute; inset: 4px; border-width: 1.5px; opacity: 0.8; }
 .note.at-work::after { position: absolute; right: var(--space-3); top: 0.8rem; width: 0.875rem; height: 0.875rem; }
 button[aria-busy] { grid-auto-flow: column; gap: var(--space-2); font-variant-numeric: tabular-nums; }
 button[aria-busy]::before { width: 1rem; height: 1rem; }
 button.icon-button[aria-busy]::before { display: none; }
 @keyframes turn { to { transform: rotate(1turn); } }
+/* Beside another window they stand still. */
+.away #bell::after, .away .note::after, .away button::before, .away :is(.now-dot, .studying, .meter i, .skeleton) { animation-play-state: paused !important; }
 .now { justify-self: end; min-height: 44px; display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-s); text-decoration: none; font-variant-numeric: tabular-nums; }
 .now-dot { width: 0.625rem; height: 0.625rem; border-radius: 50%; background: var(--color-orange); }
-body[data-phase="recording"] .now-dot { animation: breathe 1.2s ease-in-out infinite alternate; }
+body[data-phase="recording"] .now-dot { animation: breathe 1.2s steps(12) infinite alternate; }
 .bar #bell { grid-column: 4; }
 .now-state { color: var(--color-dust); }
 
@@ -561,7 +564,7 @@ main:has(> #notes:not([hidden])) { scrollbar-gutter: auto; }
 .points.key li::before { background: var(--color-yellow); height: 3px; }
 .qa { margin: 0; border-top: 1px solid var(--color-rule); max-width: 68ch; }
 .qa p { padding: 0 0 var(--space-4) var(--space-5); animation: rise 220ms var(--ease-out); }
-.studying { animation: breathe 1.2s ease-in-out infinite alternate; }
+.studying { animation: breathe 1.2s steps(12) infinite alternate; }
 .terms { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .terms li { font-weight: 500; animation: chalk 300ms var(--ease-out) both; animation-delay: var(--delay); }
 /* Work in progress */
@@ -571,7 +574,7 @@ main:has(> #notes:not([hidden])) { scrollbar-gutter: auto; }
 .meter b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .meter .bar-of-work { grid-column: 1 / 3; }
 .meter.queued { color: var(--color-dust); }
-.meter.queued i { background: var(--color-dust); transform: scaleX(1) !important; animation: breathe 1.2s ease-in-out infinite alternate; }
+.meter.queued i { background: var(--color-dust); transform: scaleX(1) !important; animation: breathe 1.2s steps(12) infinite alternate; }
 .reader header > .writing { flex: 1 0 100%; animation: rise 220ms var(--ease-out); }
 
 /* Notifications */
@@ -662,7 +665,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 summary::before { content: "+"; width: 1.5rem; font-weight: 400; }
 details[open] summary::before { content: "−"; }
 .empty { display: grid; justify-items: start; gap: var(--space-3); padding: var(--space-5) var(--space-3); color: var(--color-dust); max-width: 40ch; }
-.skeleton { height: 3.75rem; margin-bottom: var(--space-2); border-radius: var(--radius); background: var(--color-board-up); animation: breathe 1.2s ease-in-out infinite alternate; }
+.skeleton { height: 3.75rem; margin-bottom: var(--space-2); border-radius: var(--radius); background: var(--color-board-up); animation: breathe 1.2s steps(12) infinite alternate; }
 @keyframes breathe { from { opacity: 0.45; } }
 
 /* Connect */

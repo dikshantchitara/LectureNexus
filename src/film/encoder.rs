@@ -10,7 +10,9 @@ use std::path::Path;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, HSTRING, Interface};
 
 /// Pictures that may wait for the encoder. If it is slower than that, the others come later.
@@ -201,6 +203,25 @@ impl Encoder {
     pub fn finish(self) -> Result<()> {
         // SAFETY: plain COM call.
         unsafe { self.writer.Finalize() }.context("The video cannot be completed")
+    }
+}
+
+/// Whether a graphics card can encode by itself. Some that are made for laptops cannot.
+pub fn can_encode(card: &IDXGIAdapter1) -> Result<bool> {
+    // SAFETY: plain COM calls that fill locals. The list and what is in it are given back.
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let id = card.GetDesc1()?.AdapterLuid;
+        let of = attributes()?;
+        of.SetBlob(&MFT_ENUM_ADAPTER_LUID, std::slice::from_raw_parts((&raw const id).cast(), size_of_val(&id)))?;
+        let wanted = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let (mut list, mut count) = (std::ptr::null_mut(), 0);
+        MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, None, Some(&wanted), &of, &mut list, &mut count)?;
+        for n in 0..count as usize {
+            drop(list.add(n).read());
+        }
+        CoTaskMemFree(Some(list.cast()));
+        Ok(count > 0)
     }
 }
 

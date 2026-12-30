@@ -1495,6 +1495,13 @@ fn auto_study(cfg: &Config, note: &Path, emit: &Emit) -> Result<PathBuf> {
         emit(Event::TooShort { path: note.to_owned() });
         return Ok(note.to_owned());
     }
+    // The next lecture may have begun already, and must not stutter.
+    while writer::is_only_local(&cfg.exam_notes) && RECORDING.load(Ordering::Relaxed) {
+        if QUITTING.load(Ordering::Relaxed) {
+            return Ok(note.to_owned());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
     write_with_model(cfg, note, None, emit)
 }
 
