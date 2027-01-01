@@ -57,10 +57,13 @@ Once a day the app reminds you of cards that you learned and that are due again.
 
 ## Installing, updating, removing
 
-The exe runs from any folder. **Settings > This app > Install** copies it to
-`%LOCALAPPDATA%\Programs\LectureNexus` for this Windows user, without administrator rights, and adds it to
-the start menu, the desktop and the installed apps of Windows. An exe whose name ends in `Setup` installs
-itself when it is opened. Removing it in Windows keeps your notes, and asks before it removes settings and keys.
+`LectureNexus-Setup.exe` installs to `%LOCALAPPDATA%\Programs\LectureNexus` for this Windows user, without
+administrator rights, and adds the app to the start menu, the desktop and the installed apps of Windows. An older
+copy is updated. Remove it under **Settings > Apps > Installed apps**: your notes stay, and settings and keys only
+go if you tick them.
+
+`LectureNexus.exe` is the app without the setup and runs from any folder. **Settings > This app > Install** in it
+does the same as the setup.
 
 **Look for a new version** asks the address in `update_address`, by default the releases of this repository.
 It works once a release is public. A release needs a tag such as `v0.6.1` and the bundled exe under the name
@@ -243,6 +246,10 @@ starts on PCs without Vulkan (`src/graphics.rs`), and goes on with the processor
 `vulkan-headers`, `vulkan-loader` and `shaderc` have them. Use shaderc 2025.4: from 2026 on it rejects
 some shaders of whisper.cpp, and the exe does not link. `--features cuda` needs the CUDA SDK.
 
+The setup is built by GitHub: after a change in `installer`, or when **Join release files** has published an exe,
+`.github/workflows/installer.yml` wraps the exe of the release, installs, updates and removes it on a clean
+Windows, and adds `LectureNexus-Setup.exe` to the release.
+
 ## Code map
 
 | Path | Role |
@@ -252,7 +259,8 @@ some shaders of whisper.cpp, and the exe does not link. `--features cuda` needs 
 | `src/audio/` | Producer thread: PC sound and microphone, mixing, silence gate, chunking. Also reads files |
 | `src/audio/voices.rs` | Who is speaking |
 | `src/documents.rs` | The text and page pictures of PDF, Word and PowerPoint files |
-| `src/install.rs`, `src/update.rs` | Installing, removing, and new versions |
+| `installer/` | The setup and the uninstaller (NSIS), and their test |
+| `src/install.rs`, `src/update.rs` | Installing without the setup, removing, and new versions |
 | `src/film/` | Videos: the picture of a screen or window, the encoder, one clock for picture and sound, cutting |
 | `src/media.rs` | Which video is playing, and where in it |
 | `src/engine.rs` | Consumer thread: Whisper, language switching, autosave |

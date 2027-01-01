@@ -1,6 +1,7 @@
 * text=auto eol=lf
 *.dll binary
 *.png binary
+*.bmp binary
 *.ico binary
 *.woff2 binary
 THIRD-PARTY.md linguist-generated

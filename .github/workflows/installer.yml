@@ -1,0 +1,53 @@
+# Builds the setup file around the app of a release, tries it on a clean Windows and adds it to that release.
+name: Installer
+
+on:
+  push:
+    branches: [main]
+    paths: [installer/**, .github/workflows/installer.yml]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the app
+        run: |
+          if (!$env:TAG) { $env:TAG = gh release view --json tagName --jq .tagName; "TAG=$env:TAG" >> $env:GITHUB_ENV }
+          gh release download $env:TAG --pattern LectureNexus.exe --dir app
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $nsis)) { choco install nsis -y --no-progress; if ($LASTEXITCODE) { exit 1 } }
+          & $nsis /V2 "/DEXE=$pwd\app\LectureNexus.exe" "/DOUT=$pwd\LectureNexus-Setup.exe" installer\installer.nsi
+          if ($LASTEXITCODE) { exit 1 }
+          # A small program in the place of the app, and the optional part of the uninstaller switched on.
+          & $nsis /V2 "/DEXE=$env:SystemRoot\System32\PING.EXE" "/DOUT=$pwd\small.exe" /DSETTINGS= installer\installer.nsi
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Install, update and remove
+        run: installer\test.ps1
+
+      - name: Publish
+        run: |
+          gh release upload $env:TAG LectureNexus-Setup.exe --clobber
+          if ($LASTEXITCODE) { exit 1 }

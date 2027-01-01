@@ -30,11 +30,16 @@ jobs:
           gh release download "$TAG" --pattern 'part-*' --dir parts
           cat parts/part-* > LectureNexus.exe
           echo "$SHA256 *LectureNexus.exe" | sha256sum --check --strict
-          cp LectureNexus.exe LectureNexus-Setup.exe
       - name: Publish
-        run: gh release upload "$TAG" LectureNexus-Setup.exe LectureNexus.exe --clobber
+        run: gh release upload "$TAG" LectureNexus.exe --clobber
       - name: Remove the pieces
         run: |
           for part in parts/part-*; do
             gh release delete-asset "$TAG" "$(basename "$part")" --yes
           done
+
+  installer:
+    needs: join
+    uses: ./.github/workflows/installer.yml
+    with:
+      tag: ${{ inputs.tag }}
