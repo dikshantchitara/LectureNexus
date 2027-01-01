@@ -135,8 +135,18 @@ Section ${SETTINGS} "un.Settings and keys" UnSettings
   RMDir "$LOCALAPPDATA\${APP}"
   RMDir "$APPDATA\${APP}"
   ; The keys are in Windows Credential Manager, as "LectureNexus/<service>".
-  nsExec::Exec `powershell.exe -NoProfile -Command "cmdkey /list | Select-String 'target=(${APP}/.+)$$' | ForEach-Object { cmdkey /delete:$$($$_.Matches[0].Groups[1].Value.Trim()) }"`
-  Pop $0
+  System::Call 'advapi32::CredEnumerateW(w "${APP}/*", i 0, *i .r1, *p .r2) i .r0'
+  ${If} $0 <> 0
+    StrCpy $3 $2
+    ${DoWhile} $1 > 0
+      System::Call '*$3(p .r4)'
+      System::Call '*$4(i, i .r5, w .r6)'
+      System::Call 'advapi32::CredDeleteW(w r6, i r5, i 0)'
+      IntOp $3 $3 + 4
+      IntOp $1 $1 - 1
+    ${Loop}
+    System::Call 'advapi32::CredFree(p r2)'
+  ${EndIf}
 SectionEnd
 
 !insertmacro MUI_UNFUNCTION_DESCRIPTION_BEGIN

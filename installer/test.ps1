@@ -46,11 +46,11 @@ Check 'its command line answers' ($p.ExitCode -eq 1)
 '--- removing keeps settings and keys'
 New-Item $config -ItemType Directory -Force | Out-Null
 Set-Content "$config\config.toml" ''
-cmdkey /generic:"$app/Google Gemini" /user:test /pass:test | Out-Null
+foreach ($key in 'Google Gemini', 'Notion') { Start-Process cmdkey "/generic:`"$app/$key`" /user:test /pass:test" -Wait -NoNewWindow }
 Check 'the uninstaller ends well' ((Remove-App $dir) -eq 0)
 Check-Gone $dir
 Check 'the settings stay' (Test-Path "$config\config.toml")
-Check 'the keys stay' ((cmdkey /list | Out-String) -match "$app/Google Gemini")
+Check 'the keys stay' ((cmdkey /list | Select-String "$app/").Count -eq 2)
 Start-Sleep 5  # the app tidies its folder a little later
 
 '--- while it is working'
