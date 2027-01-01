@@ -2,7 +2,7 @@
 
 ## New setup for 0.7.0, 2027-01-01
 
-- `LectureNexus-Setup.exe` is a real setup with its own uninstaller. Removing the app can also remove settings and keys, if you tick that. The app itself is the same.
+- `LectureNexus-Setup.exe` is a real setup with its own uninstaller. Run it again to repair, update or uninstall. Removing the app can also remove settings and keys, if you tick that. The app itself is the same.
 
 ## 0.7.0, 2026-12-30
 

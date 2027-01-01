@@ -59,7 +59,7 @@ Once a day the app reminds you of cards that you learned and that are due again.
 
 `LectureNexus-Setup.exe` installs to `%LOCALAPPDATA%\Programs\LectureNexus` for this Windows user, without
 administrator rights, and adds the app to the start menu, the desktop and the installed apps of Windows. An older
-copy is updated. Remove it under **Settings > Apps > Installed apps**: your notes stay, and settings and keys only
+copy is updated, and running the same setup again offers to repair or uninstall the app. Remove it under **Settings > Apps > Installed apps**: your notes stay, and settings and keys only
 go if you tick them.
 
 `LectureNexus.exe` is the app without the setup and runs from any folder. **Settings > This app > Install** in it

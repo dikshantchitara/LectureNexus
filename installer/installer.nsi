@@ -6,6 +6,8 @@ SetCompressor /SOLID lzma
 RequestExecutionLevel user
 !include MUI2.nsh
 !include LogicLib.nsh
+!include nsDialogs.nsh
+!include WordFunc.nsh
 
 !define APP "LectureNexus"
 !define AUTHOR "Dikshant Chitara (DC27)"
@@ -41,12 +43,19 @@ VIAddVersionKey LegalCopyright "Copyright (c) 2026 ${AUTHOR}"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "side.bmp"
 !define MUI_ABORTWARNING
 
+; The version that is installed already, or nothing.
+Var Installed
+Var Uninstall
+Page custom ChoosePage ChooseLeave
+
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfInstalled
 !define MUI_WELCOMEPAGE_TITLE "${APP} ${VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "Records lectures, meetings and videos, writes them down on this PC and turns them into notes.$\r$\n$\r$\nIt is installed for you only, with shortcuts in the start menu and on the desktop. If you have it already, it is updated, and your notes, settings and keys stay."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP}.exe"
 !define MUI_FINISHPAGE_LINK "${APP} on GitHub"
 !define MUI_FINISHPAGE_LINK_LOCATION "${SITE}"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfInstalled
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -57,6 +66,56 @@ VIAddVersionKey LegalCopyright "Copyright (c) 2026 ${AUTHOR}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ${If} ${FileExists} "$INSTDIR\${APP}.exe"
+    ReadRegStr $Installed HKCU "${ENTRY}" "DisplayVersion"
+  ${EndIf}
+FunctionEnd
+
+Function SkipIfInstalled
+  ${If} $Installed != ""
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function ChoosePage
+  ${If} $Installed == ""
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "${APP} $Installed is installed" "Choose what to do."
+  ${VersionCompare} "${VERSION}" "$Installed" $0
+  ${If} $0 = 0
+    StrCpy $1 "&Repair or reinstall ${APP}"
+  ${ElseIf} $0 = 1
+    StrCpy $1 "&Update ${APP} to version ${VERSION}"
+  ${Else}
+    StrCpy $1 "&Go back to the older version ${VERSION}"
+  ${EndIf}
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateRadioButton} 10u 12u 280u 12u "$1"
+  Pop $0
+  ${NSD_Check} $0
+  ${NSD_SetFocus} $0
+  ${NSD_CreateLabel} 22u 26u 268u 20u "Puts the app, its shortcuts and its uninstaller in place again. Your settings stay."
+  Pop $0
+  ${NSD_CreateRadioButton} 10u 56u 280u 12u "U&ninstall ${APP}"
+  Pop $Uninstall
+  ${NSD_CreateLabel} 22u 70u 268u 20u "Opens the uninstaller, which asks what to remove."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function ChooseLeave
+  ${NSD_GetState} $Uninstall $0
+  ${If} $0 = ${BST_CHECKED}
+    ; A copy that was installed before this setup existed removes itself in its own way.
+    ReadRegStr $0 HKCU "${ENTRY}" "UninstallString"
+    Exec $0
+    Quit
+  ${EndIf}
+FunctionEnd
 
 Section "${APP}" Main
   SetOutPath "$INSTDIR"
@@ -119,6 +178,7 @@ Section "un.${APP}" UnMain
     Abort
   ${EndIf}
   Delete "$INSTDIR\${APP}.old.exe"
+  Delete "$INSTDIR\${APP}.part"
   Delete "$INSTDIR\uninstall.exe"
   ; Only goes if nothing else is in it.
   RMDir "$INSTDIR"

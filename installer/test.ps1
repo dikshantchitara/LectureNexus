@@ -39,6 +39,12 @@ Setup "$app-Setup.exe"
 Check-Installed $dir
 Check 'it starts with Windows from its new place' ((Get-ItemProperty $run).$app -eq "`"$dir\$app.exe`" --tray")
 
+'--- repair'
+Set-Content "$dir\$app.exe" 'damaged'
+Remove-Item $links
+Setup "$app-Setup.exe"
+Check-Installed $dir
+
 '--- the app runs'
 $p = Start-Process "$dir\$app.exe" 'notes missing.txt' -Wait -PassThru
 Check 'its command line answers' ($p.ExitCode -eq 1)
