@@ -1,9 +1,11 @@
 # Installs, updates and removes the real app, so it only runs on the throwaway machines of GitHub.
 if (!$env:GITHUB_ACTIONS) { throw 'This changes the installed app of whoever runs it.' }
 $ErrorActionPreference = 'Stop'
+trap { "::error::$_ (line $($_.InvocationInfo.ScriptLineNumber))"; exit 1 }
 $app = 'LectureNexus'
 $entry = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$app"
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (!(Test-Path $run)) { New-Item $run | Out-Null }  # missing until something starts with Windows
 $links = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$app.lnk", "$([Environment]::GetFolderPath('Desktop'))\$app.lnk"
 $ping = "$env:SystemRoot\System32\PING.EXE"
 
